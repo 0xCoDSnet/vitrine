@@ -90,36 +90,20 @@ jobs:
           test ! -e "$TMP_HOME/.local/share/vitrine/app"
           test -d "$TMP_HOME/.local/share/vitrine/prefixes/sample-game"
 
-      - name: Read version for nFPM smoke check
-        id: pkgver
+      - name: Install nFPM v2.49.2
+        run: |
+          TMP_NFPM="$(mktemp -d)"
+          trap 'rm -rf "$TMP_NFPM"' EXIT
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_amd64.deb" -o "$TMP_NFPM/nfpm.deb"
+          echo "e0bdebb4da741c4aa36a807543769fef350f0c9c444e4838b57477162af75456  $TMP_NFPM/nfpm.deb" | sha256sum -c -
+          sudo dpkg -i "$TMP_NFPM/nfpm.deb"
+          nfpm --version
+
+      - name: Smoke-test nFPM packaging (deb, rpm, archlinux)
         run: |
           VER="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
           mkdir -p /tmp/nfpm-smoke
-
-      - name: Validate nfpm.yaml (deb)
-        uses: goreleaser/nfpm-action@v2
-        env:
-          VERSION: ${{ steps.pkgver.outputs.version }}
-        with:
-          config: packaging/nfpm.yaml
-          packager: deb
-          target: /tmp/nfpm-smoke/
-
-      - name: Validate nfpm.yaml (rpm)
-        uses: goreleaser/nfpm-action@v2
-        env:
-          VERSION: ${{ steps.pkgver.outputs.version }}
-        with:
-          config: packaging/nfpm.yaml
-          packager: rpm
-          target: /tmp/nfpm-smoke/
-
-      - name: Validate nfpm.yaml (archlinux)
-        uses: goreleaser/nfpm-action@v2
-        env:
-          VERSION: ${{ steps.pkgver.outputs.version }}
-        with:
-          config: packaging/nfpm.yaml
-          packager: archlinux
-          target: /tmp/nfpm-smoke/
+          for pkg in deb rpm archlinux; do
+            VERSION="$VER" nfpm package --config packaging/nfpm.yaml --packager "$pkg" --target /tmp/nfpm-smoke/
+          done
+          ls -lh /tmp/nfpm-smoke/

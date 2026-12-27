@@ -79,32 +79,25 @@ jobs:
           tar -C "$STAGE_DIR" -czf "dist/vitrine-${VERSION}-linux-portable.tar.gz" "vitrine-${VERSION}"
           rm -rf "$STAGE_DIR"
 
-      - name: Build deb package
-        uses: goreleaser/nfpm-action@v2
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
-        with:
-          config: packaging/nfpm.yaml
-          packager: deb
-          target: dist/
+      - name: Install nFPM v2.49.2
+        run: |
+          TMP_NFPM="$(mktemp -d)"
+          trap 'rm -rf "$TMP_NFPM"' EXIT
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_amd64.deb" -o "$TMP_NFPM/nfpm.deb"
+          echo "e0bdebb4da741c4aa36a807543769fef350f0c9c444e4838b57477162af75456  $TMP_NFPM/nfpm.deb" | sha256sum -c -
+          sudo dpkg -i "$TMP_NFPM/nfpm.deb"
+          nfpm --version
 
-      - name: Build rpm package
-        uses: goreleaser/nfpm-action@v2
+      - name: Build deb, rpm, and Arch Linux packages
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-        with:
-          config: packaging/nfpm.yaml
-          packager: rpm
-          target: dist/
-
-      - name: Build Arch Linux package
-        uses: goreleaser/nfpm-action@v2
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
-        with:
-          config: packaging/nfpm.yaml
-          packager: archlinux
-          target: dist/
+        run: |
+          find src/vitrine -type d -name '__pycache__' -exec rm -rf {} +
+          mkdir -p dist
+          for pkg in deb rpm archlinux; do
+            VERSION="${VERSION}" nfpm package --config packaging/nfpm.yaml --packager "$pkg" --target dist/
+          done
+          ls -lh dist/
 
       - name: Generate SHA256SUMS.txt
         run: |
