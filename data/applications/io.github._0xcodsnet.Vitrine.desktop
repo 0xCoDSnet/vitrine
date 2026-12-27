@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Vitrine
+Name[ru]=Vitrine
+GenericName=Wine Game Manager
+GenericName[ru]=Менеджер игр Wine
+Comment=Install and run Windows games in isolated Wine prefixes
+Comment[ru]=Установка и запуск Windows-игр в изолированных префиксах Wine
+Exec=vitrine %f
+Icon=io.github._0xcodsnet.Vitrine
+Terminal=false
+Categories=Game;Utility;
+Keywords=wine;dxvk;vkd3d;gaming;windows;prefix;
+Keywords[ru]=wine;dxvk;vkd3d;игры;windows;префикс;
+MimeType=application/x-ms-dos-executable;application/x-msi;application/vnd.microsoft.portable-executable;
+StartupNotify=true
+StartupWMClass=io.github._0xcodsnet.Vitrine

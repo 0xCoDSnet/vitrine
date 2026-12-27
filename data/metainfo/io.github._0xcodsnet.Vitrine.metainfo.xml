@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github._0xcodsnet.Vitrine</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Vitrine</name>
+  <summary>Install and run Windows games in isolated Wine prefixes</summary>
+  <summary xml:lang="ru">Установка и запуск Windows-игр в изолированных префиксах Wine</summary>
+  <description>
+    <p>
+      Vitrine is a lightweight Linux game library manager built with GTK4 and Libadwaita.
+      It installs Windows .exe and .msi games into isolated Wine prefixes with DXVK and
+      VKD3D-Proton support and exposes per-game display, renderer, and FPS controls.
+    </p>
+    <p xml:lang="ru">
+      Vitrine — лёгкий менеджер библиотеки игр для Linux на базе GTK4 и Libadwaita.
+      Он устанавливает Windows-игры (.exe и .msi) в изолированные префиксы Wine с
+      поддержкой DXVK и VKD3D-Proton и предоставляет настройки экрана, рендерера и
+      ограничения FPS для каждой игры.
+    </p>
+    <ul>
+      <li>Isolated per-game Wine prefixes without symlinks to home directories</li>
+      <li>Guided .exe and .msi installer wizard with automatic .lnk and .exe detection</li>
+      <li>Per-game window mode, resolution, DXVK/VKD3D-Proton, VSync, and FPS cap settings</li>
+      <li>Built-in Wine, DXVK, and VKD3D-Proton runtime manager with SHA-256 verification</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github._0xcodsnet.Vitrine.desktop</launchable>
+  <url type="homepage">https://github.com/0xCoDSnet/vitrine</url>
+  <url type="bugtracker">https://github.com/0xCoDSnet/vitrine/issues</url>
+  <url type="vcs-browser">https://github.com/0xCoDSnet/vitrine</url>
+  <developer id="io.github._0xcodsnet">
+    <name>0xCoDSnet</name>
+  </developer>
+  <provides>
+    <binary>vitrine</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <categories>
+    <category>Game</category>
+    <category>Utility</category>
+  </categories>
+  <releases>
+    <release version="0.1.0" date="2026-12-27">
+      <description>
+        <p>Initial release with isolated Wine prefixes, guided installer wizard, DXVK/VKD3D-Proton runtime management, and CLI support.</p>
+      </description>
+    </release>
+  </releases>
+</component>

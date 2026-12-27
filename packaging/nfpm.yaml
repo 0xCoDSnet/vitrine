@@ -1,0 +1,60 @@
+name: vitrine
+arch: all
+platform: linux
+version: ${VERSION}
+section: games
+priority: optional
+maintainer: 0xCoDSnet <76873593+0xcodsnet@users.noreply.github.com>
+description: |
+  Minimalist Linux Wine and DXVK game library manager.
+  Installs Windows .exe and .msi games into isolated Wine prefixes with
+  per-game display, renderer, DXVK/VKD3D-Proton, and FPS controls.
+homepage: https://github.com/0xCoDSnet/vitrine
+license: GPL-3.0-or-later
+
+contents:
+  - src: ./src/vitrine
+    dst: /usr/share/vitrine/vitrine
+    type: tree
+    file_info:
+      mode: 0644
+  - src: ./packaging/vitrine-wrapper.py
+    dst: /usr/bin/vitrine
+    file_info:
+      mode: 0755
+  - src: ./data/applications/io.github._0xcodsnet.Vitrine.desktop
+    dst: /usr/share/applications/io.github._0xcodsnet.Vitrine.desktop
+    file_info:
+      mode: 0644
+  - src: ./data/icons/hicolor/scalable/apps/io.github._0xcodsnet.Vitrine.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.github._0xcodsnet.Vitrine.svg
+    file_info:
+      mode: 0644
+  - src: ./data/metainfo/io.github._0xcodsnet.Vitrine.metainfo.xml
+    dst: /usr/share/metainfo/io.github._0xcodsnet.Vitrine.metainfo.xml
+    file_info:
+      mode: 0644
+  - src: ./LICENSE
+    dst: /usr/share/licenses/vitrine/LICENSE
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - python3
+      - python3-gi
+      - gir1.2-gtk-4.0
+      - gir1.2-adw-1
+  rpm:
+    depends:
+      - python3
+      - python3-gobject
+      - gtk4
+      - libadwaita
+  archlinux:
+    depends:
+      - python
+      - python-gobject
+      - gtk4
+      - libadwaita

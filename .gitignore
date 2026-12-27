@@ -1,0 +1,36 @@
+# Python bytecode and packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.installed.cfg
+*.egg
+build/
+dist/
+wheels/
+
+# Virtual environments
+.venv/
+venv/
+env/
+.env
+
+# Test, lint, and typecheck caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Release artifacts
+*.deb
+*.rpm
+*.pkg.tar.zst
+*.tar.gz
+SHA256SUMS.txt
+
+# Editor and OS files
+.DS_Store
+*.swp
+*.swo
+*~

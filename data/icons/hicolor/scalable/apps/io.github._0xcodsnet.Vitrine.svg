@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <!-- Outer frame vertical depth -->
+    <linearGradient id="frameBase" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2a314b"/>
+      <stop offset="100%" stop-color="#131726"/>
+    </linearGradient>
+
+    <!-- Outer metallic/slate bevel -->
+    <linearGradient id="frameStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6b7db3" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#3c466b" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#202740" stop-opacity="0.9"/>
+    </linearGradient>
+
+    <!-- Inner glass showcase chamber -->
+    <linearGradient id="chamberBg" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#171d33"/>
+      <stop offset="100%" stop-color="#0b0e1a"/>
+    </linearGradient>
+
+    <!-- Subtle radial ambient glow behind emblem -->
+    <radialGradient id="emblemGlow" cx="50%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0b0e1a" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Geometric gem / diamond facet gradients -->
+    <linearGradient id="gemFacetTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="gemFacetBottom" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4f46e5"/>
+      <stop offset="100%" stop-color="#7c3aed"/>
+    </linearGradient>
+
+    <!-- Play glyph fill -->
+    <linearGradient id="playFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#c7d2fe"/>
+    </linearGradient>
+
+    <!-- Translucent diagonal glass reflection -->
+    <linearGradient id="glassGlint" x1="0" y1="0" x2="0.85" y2="0.85">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="48%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <clipPath id="chamberClip">
+      <rect x="20" y="18" width="88" height="88" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <!-- GNOME HIG bottom shadow edge -->
+  <rect x="12" y="16" width="104" height="104" rx="24" fill="#070912" fill-opacity="0.55"/>
+
+  <!-- Outer showcase frame -->
+  <rect x="12" y="10" width="104" height="104" rx="24" fill="url(#frameBase)" stroke="url(#frameStroke)" stroke-width="2"/>
+
+  <!-- Inner glass chamber -->
+  <rect x="20" y="18" width="88" height="88" rx="16" fill="url(#chamberBg)" stroke="#394469" stroke-opacity="0.55" stroke-width="1.2"/>
+
+  <!-- Ambient glow inside showcase -->
+  <circle cx="64" cy="62" r="40" fill="url(#emblemGlow)" clip-path="url(#chamberClip)"/>
+
+  <!-- Geometric faceted gem frame -->
+  <polygon points="64,29 95,62 64,95 33,62" fill="#1e2544" stroke="#60a5fa" stroke-opacity="0.45" stroke-width="1.5"/>
+  <polygon points="64,29 95,62 64,62" fill="url(#gemFacetTop)" fill-opacity="0.32"/>
+  <polygon points="64,29 33,62 64,62" fill="#a5f3fc" fill-opacity="0.18"/>
+  <polygon points="64,95 95,62 64,62" fill="url(#gemFacetBottom)" fill-opacity="0.42"/>
+  <polygon points="64,95 33,62 64,62" fill="#312e81" fill-opacity="0.55"/>
+
+  <!-- Inner gem bezel -->
+  <polygon points="64,37 87,62 64,87 41,62" fill="#11162a" fill-opacity="0.82" stroke="#818cf8" stroke-opacity="0.55" stroke-width="1.2"/>
+
+  <!-- Crisp geometric play triangle -->
+  <path d="M57 50.5 C57 48.9 58.8 47.9 60.2 48.7 L76.8 59.2 C78.1 60.0 78.1 62.0 76.8 62.8 L60.2 73.3 C58.8 74.1 57 73.1 57 71.5 Z" fill="url(#playFill)"/>
+
+  <!-- Glass showcase reflection overlay -->
+  <g clip-path="url(#chamberClip)">
+    <polygon points="16,14 96,14 26,84 16,84" fill="url(#glassGlint)"/>
+    <line x1="28" y1="19" x2="100" y2="19" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.5" stroke-linecap="round"/>
+  </g>
+</svg>

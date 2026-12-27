@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and test tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest ruff
+          pip install -e . --no-deps
+
+      - name: Lint with ruff
+        run: ruff check src tests
+
+      - name: Run unit tests
+        run: pytest -v
+
+  ui-and-packaging-smoke:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK4, Libadwaita, Xvfb, and metadata validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            python3-gi \
+            gir1.2-gtk-4.0 \
+            gir1.2-adw-1 \
+            python3-pytest \
+            xvfb \
+            desktop-file-utils \
+            appstream
+
+      - name: Verify GTK4 UI dependencies under Xvfb
+        run: xvfb-run -a env PYTHONPATH=src /usr/bin/python3 -m vitrine --check-ui
+
+      - name: Run UI tests under Xvfb
+        run: |
+          if [[ -f tests/test_ui.py ]]; then
+            xvfb-run -a env PYTHONPATH=src /usr/bin/python3 -m pytest tests/test_ui.py -v
+          else
+            echo "tests/test_ui.py not present; skipping."
+          fi
+
+      - name: Validate desktop entry and AppStream metadata
+        run: |
+          desktop-file-validate data/applications/io.github._0xcodsnet.Vitrine.desktop
+          appstreamcli validate --no-net data/metainfo/io.github._0xcodsnet.Vitrine.metainfo.xml
+
+      - name: Smoke-test install.sh and uninstall.sh in isolated HOME
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME"' EXIT
+
+          HOME="$TMP_HOME" ./packaging/install.sh
+          test -x "$TMP_HOME/.local/bin/vitrine"
+          test -f "$TMP_HOME/.local/share/applications/io.github._0xcodsnet.Vitrine.desktop"
+          test -f "$TMP_HOME/.local/share/icons/hicolor/scalable/apps/io.github._0xcodsnet.Vitrine.svg"
+          test -f "$TMP_HOME/.local/share/metainfo/io.github._0xcodsnet.Vitrine.metainfo.xml"
+
+          HOME="$TMP_HOME" "$TMP_HOME/.local/bin/vitrine" --version
+          HOME="$TMP_HOME" xvfb-run -a "$TMP_HOME/.local/bin/vitrine" --check-ui
+
+          mkdir -p "$TMP_HOME/.local/share/vitrine/prefixes/sample-game"
+          HOME="$TMP_HOME" ./packaging/uninstall.sh
+          test ! -e "$TMP_HOME/.local/bin/vitrine"
+          test ! -e "$TMP_HOME/.local/share/vitrine/app"
+          test -d "$TMP_HOME/.local/share/vitrine/prefixes/sample-game"
+
+      - name: Read version for nFPM smoke check
+        id: pkgver
+        run: |
+          VER="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          mkdir -p /tmp/nfpm-smoke
+
+      - name: Validate nfpm.yaml (deb)
+        uses: goreleaser/nfpm-action@v2
+        env:
+          VERSION: ${{ steps.pkgver.outputs.version }}
+        with:
+          config: packaging/nfpm.yaml
+          packager: deb
+          target: /tmp/nfpm-smoke/
+
+      - name: Validate nfpm.yaml (rpm)
+        uses: goreleaser/nfpm-action@v2
+        env:
+          VERSION: ${{ steps.pkgver.outputs.version }}
+        with:
+          config: packaging/nfpm.yaml
+          packager: rpm
+          target: /tmp/nfpm-smoke/
+
+      - name: Validate nfpm.yaml (archlinux)
+        uses: goreleaser/nfpm-action@v2
+        env:
+          VERSION: ${{ steps.pkgver.outputs.version }}
+        with:
+          config: packaging/nfpm.yaml
+          packager: archlinux
+          target: /tmp/nfpm-smoke/
