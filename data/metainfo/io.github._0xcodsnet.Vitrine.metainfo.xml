@@ -41,6 +41,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.2.2" date="2026-12-29">
+      <description>
+        <p>Fixed Linux LAN game discovery (Warcraft III, Heroes III, CS 1.6, Minecraft LAN, etc.) by emitting routes = ["255.255.255.255/32"] in Linux EasyTier configs so limited UDP broadcast traffic routes automatically into vitrine0 and tears down on disconnect, while pinning manual_routes against peer-advertised proxy route injection.</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-29">
       <description>
         <p>Added automatic fastest public community relay selection with strict anti-SSRF checks, live fail-fast relay reachability pre-checks, persisted default relay setting, and fixed friend-host UPnP endpoint port mapping.</p>

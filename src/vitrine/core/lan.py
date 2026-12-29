@@ -1143,6 +1143,10 @@ def render_easytier_toml(
     Security & compatibility invariants:
       - Never emits `rpc_portal` (must be passed via `-r` CLI flag) or `proxy_networks`.
       - `dev_name = "vitrine0"` is emitted inside `[flags]` on Linux only (omitted for Windows).
+      - `routes = ["255.255.255.255/32"]` is emitted at top-level on Linux only
+        (omitted for Windows) so `easytier-core` automatically routes UDP limited
+        broadcasts to `vitrine0` (cleaning up on exit) and locks `manual_routes`
+        against foreign peer proxy-route injection.
       - Host sets deterministic `ipv4 = "<host_ip>/24"` + `dhcp = false`.
       - Joiner and Windows export set `dhcp = true` without `ipv4`.
       - In `friend_host` mode, host omits its own `host_endpoints` from `[[peer]]`.
@@ -1174,6 +1178,9 @@ def render_easytier_toml(
     else:
         lines.append("dhcp = true")
         lines.append("listeners = []")
+
+    if not for_windows:
+        lines.append('routes = ["255.255.255.255/32"]')
 
     lines.extend(
         [

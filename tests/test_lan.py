@@ -257,6 +257,7 @@ def test_render_easytier_toml_host_joiner_and_windows() -> None:
     assert "peer" not in parsed_host  # No self-loop in friend_host mode
     assert "rpc_portal" not in parsed_host
     assert "proxy_networks" not in parsed_host
+    assert parsed_host["routes"] == ["255.255.255.255/32"]
     assert "dev_name" not in parsed_host  # Must be inside [flags], NOT top-level
     assert parsed_host["flags"]["dev_name"] == "vitrine0"
     assert parsed_host["network_identity"]["network_name"] == cfg_fh.network_name
@@ -283,6 +284,7 @@ def test_render_easytier_toml_host_joiner_and_windows() -> None:
     assert "ipv4" not in parsed_join
     assert parsed_join["dhcp"] is True
     assert parsed_join["listeners"] == []
+    assert parsed_join["routes"] == ["255.255.255.255/32"]
     assert parsed_join["flags"]["dev_name"] == "vitrine0"
     assert [p["uri"] for p in parsed_join["peer"]] == list(cfg_fh.peers)
     assert "rpc_portal" not in parsed_join
@@ -292,6 +294,7 @@ def test_render_easytier_toml_host_joiner_and_windows() -> None:
     parsed_win = tomllib.loads(win_toml)
     assert "ipv4" not in parsed_win
     assert parsed_win["dhcp"] is True
+    assert "routes" not in parsed_win
     assert "dev_name" not in parsed_win
     assert "dev_name" not in parsed_win["flags"]
     assert "rpc_portal" not in parsed_win

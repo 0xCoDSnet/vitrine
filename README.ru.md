@@ -47,15 +47,15 @@ Vitrine подойдёт тем, кому нужен лёгкий нативны
 
 - **Fedora / RHEL**:
   ```bash
-  sudo dnf install ./vitrine-0.2.1-1.noarch.rpm
+  sudo dnf install ./vitrine-0.2.2-1.noarch.rpm
   ```
 - **Debian / Ubuntu**:
   ```bash
-  sudo apt install ./vitrine_0.2.1_all.deb
+  sudo apt install ./vitrine_0.2.2_all.deb
   ```
 - **Arch Linux**:
   ```bash
-  sudo pacman -U ./vitrine-0.2.1-1-any.pkg.tar.zst
+  sudo pacman -U ./vitrine-0.2.2-1-any.pkg.tar.zst
   ```
 
 ### Пользовательская установка (без `sudo`)
@@ -66,7 +66,7 @@ Vitrine подойдёт тем, кому нужен лёгкий нативны
 - Ubuntu / Debian: `sudo apt install python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`
 - Arch Linux: `sudo pacman -S python python-gobject gtk4 libadwaita`
 
-Затем запустите установщик из архива `vitrine-0.2.1-linux-portable.tar.gz` или локального клона репозитория:
+Затем запустите установщик из архива `vitrine-0.2.2-linux-portable.tar.gz` или локального клона репозитория:
 
 ```bash
 ./packaging/install.sh
@@ -117,7 +117,7 @@ vitrine [ОПЦИИ] [КОМАНДА]
 | `vitrine update [--check\|--apply] [--runtimes-only] [--json]` | Проверить или применить обновления Vitrine и рантаймов (SHA-256 + атомарный откат) |
 | `--root PATH` | Использовать портативный каталог (переопределяет `VITRINE_ROOT` и XDG) |
 | `--check-ui` | Проверить доступность GTK4 и Libadwaita и выйти |
-| `--version` | Вывести `vitrine 0.2.1` и выйти |
+| `--version` | Вывести `vitrine 0.2.2` и выйти |
 
 ## Автообновления и автонастройка в 1 клик
 
