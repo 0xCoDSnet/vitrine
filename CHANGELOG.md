@@ -4,6 +4,12 @@ All notable changes to Vitrine are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-29
+
+### Fixed
+
+- Fixed Linux LAN game discovery (Warcraft III, Heroes III, CS 1.6, Minecraft LAN, etc.) by emitting `routes = ["255.255.255.255/32"]` in Linux EasyTier configs so limited UDP broadcast traffic routes automatically into `vitrine0` and tears down on disconnect, while pinning `manual_routes` to prevent peer-advertised proxy route injection.
+
 ## [0.2.1] - 2026-12-29
 
 ### Added
