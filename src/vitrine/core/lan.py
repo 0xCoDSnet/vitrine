@@ -22,6 +22,7 @@ import ssl
 import stat
 import struct
 import subprocess
+import tempfile
 import time
 import urllib.parse
 import uuid
@@ -39,10 +40,10 @@ from vitrine.runners.manager import RuntimeManager
 DEFAULT_LISTEN_PORT = 11010
 COMMUNITY_RELAY_URI = "tcp://public.easytier.top:11010"
 COMMUNITY_RELAY_SEEDS: tuple[str, ...] = (
+    "tcp://et.basd1.de:11010",
     "tcp://us01.225284.xyz:11010",
     "tcp://et1.fuis.top:11010",
     "tcp://ethd.ruixuan.online:22020",
-    "tcp://et.basd1.de:11010",
     "tcp://et-cn-02.kivotos.online:11010",
 )
 COMMUNITY_RELAY_DIRECTORY_URL = "https://info.qtet.cn/uptime/status/easytier"
@@ -109,6 +110,20 @@ _MAX_PEERS = 8
 _MAX_ROOM_NAME_LEN = 48
 _CLI_QUERY_TIMEOUT = 2.0
 _LOG_TAIL_BYTES = 4096
+_PROBE_LOG_MAX_BYTES = 2 * 1024 * 1024
+_CLI_JSON_MAX_BYTES = 1024 * 1024
+_HANDSHAKE_CONN_LINE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+"
+    r"(?:INFO|WARN|ERROR|DEBUG|TRACE)\s+CORE::INSTANCE::CONNECTION:\s+(.*)$"
+)
+_HANDSHAKE_URL_KV_RE = re.compile(r"\burl=(\S+)")
+_HANDSHAKE_DST_PEER_RE = re.compile(r"\bdst_peer_id:\s*(\d+)\b")
+_HANDSHAKE_REMOTE_ADDR_RE = re.compile(
+    r'\bremote_addr:\s*Some\(\s*Url\s*\{\s*url:\s*"([^"]+)"'
+)
+_HANDSHAKE_RESOLVED_ADDR_RE = re.compile(
+    r'\bresolved_remote_addr:\s*Some\(\s*Url\s*\{\s*url:\s*"([^"]+)"'
+)
 
 
 @dataclass(frozen=True)
@@ -735,20 +750,474 @@ def discover_community_relays(
     return found
 
 
-def select_fastest_public_relay(
+def _parse_probe_log_events(
+    text: str,
+    candidate_set: frozenset[str],
+    *,
+    require_public_ip: bool,
+    active: dict[str, str] | None = None,
+    failed: set[str] | None = None,
+    rejected: set[str] | None = None,
+) -> tuple[dict[str, str], set[str], set[str]]:
+    """Parse EasyTier probe log lines into `(active_uri_to_peer_id, failed_uris, rejected_uris)`."""
+    if active is None:
+        active = {}
+    if failed is None:
+        failed = set()
+    if rejected is None:
+        rejected = set()
+
+    for line in text.splitlines():
+        conn_match = _HANDSHAKE_CONN_LINE_RE.match(line)
+        if not conn_match:
+            continue
+        body = conn_match.group(1)
+
+        if body.startswith("[") and "] new peer connection added " in body:
+            peer_match = _HANDSHAKE_DST_PEER_RE.search(body)
+            remote_match = _HANDSHAKE_REMOTE_ADDR_RE.search(body)
+            if not peer_match or not remote_match:
+                continue
+            try:
+                uri = validate_peer_uri(remote_match.group(1))
+            except ValueError:
+                continue
+            if uri not in candidate_set:
+                continue
+            if require_public_ip:
+                resolved_match = _HANDSHAKE_RESOLVED_ADDR_RE.search(body)
+                if resolved_match:
+                    resolved_host = urllib.parse.urlsplit(resolved_match.group(1)).hostname or ""
+                    if not _is_public_ip(resolved_host):
+                        rejected.add(uri)
+                        active.pop(uri, None)
+                        continue
+                else:
+                    remote_host = urllib.parse.urlsplit(uri).hostname or ""
+                    if not _is_public_ip(remote_host):
+                        rejected.add(uri)
+                        active.pop(uri, None)
+                        continue
+            if uri in rejected:
+                continue
+            active[uri] = peer_match.group(1)
+            failed.discard(uri)
+        elif body.startswith("[") and "] peer connection removed " in body:
+            remote_match = _HANDSHAKE_REMOTE_ADDR_RE.search(body)
+            if remote_match:
+                try:
+                    uri = validate_peer_uri(remote_match.group(1))
+                except ValueError:
+                    uri = ""
+                if uri:
+                    active.pop(uri, None)
+            peer_match = _HANDSHAKE_DST_PEER_RE.search(body)
+            if peer_match:
+                removed_id = peer_match.group(1)
+                for uri in [k for k, v in active.items() if v == removed_id]:
+                    active.pop(uri, None)
+        elif body.startswith("manual connection failed"):
+            fail_match = _HANDSHAKE_URL_KV_RE.search(body[len("manual connection failed") :])
+            if not fail_match:
+                continue
+            raw_url = fail_match.group(1).rstrip(",);")
+            try:
+                uri = validate_peer_uri(raw_url)
+            except ValueError:
+                continue
+            if uri in candidate_set and uri not in active:
+                failed.add(uri)
+
+    return (active, failed, rejected)
+
+
+def _parse_easytier_peer_latencies_by_id(raw: str) -> dict[str, float | None]:
+    """Parse `easytier-cli -o json peer` into `{peer_id: lat_ms_or_None}` excluding local."""
+    if not raw or len(raw) > _CLI_JSON_MAX_BYTES or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+
+    rows: list[Any] = []
+    if isinstance(data, list):
+        if data and all(isinstance(item, dict) and "result" in item for item in data):
+            for wrapper in data:
+                inner = wrapper.get("result")
+                if isinstance(inner, list):
+                    rows.extend(inner)
+        else:
+            rows = data
+    elif isinstance(data, dict) and isinstance(data.get("result"), list):
+        rows = data["result"]
+    else:
+        return {}
+
+    latencies: dict[str, float | None] = {}
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        cost_lower = str(item.get("cost") or "").strip().lower()
+        if cost_lower == "local":
+            continue
+        peer_id = str(item.get("id") or "").strip()
+        if not peer_id:
+            continue
+        lat = _parse_optional_float(item.get("lat_ms"))
+        if lat is not None and lat < 0:
+            lat = None
+        latencies[peer_id] = lat
+    return latencies
+
+
+def _read_incremental_log_lines(
+    path: Path,
+    offset: int,
+    remainder: bytes,
+    total_read: int,
+    *,
+    flush_partial: bool = False,
+    max_bytes: int = _PROBE_LOG_MAX_BYTES,
+) -> tuple[str, int, bytes, int]:
+    """Read newly appended log bytes from `offset` up to a cumulative `max_bytes` cap."""
+    remaining_budget = max_bytes - total_read
+    chunk = b""
+    if remaining_budget > 0:
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(offset)
+                chunk = fh.read(remaining_budget)
+        except OSError:
+            chunk = b""
+
+    new_offset = offset + len(chunk)
+    new_total = total_read + len(chunk)
+    combined = remainder + chunk
+    if not combined:
+        return ("", new_offset, b"", new_total)
+
+    if flush_partial or new_total >= max_bytes:
+        return (combined.decode("utf-8", errors="replace"), new_offset, b"", new_total)
+
+    last_nl = combined.rfind(b"\n")
+    if last_nl == -1:
+        return ("", new_offset, combined, new_total)
+    complete = combined[: last_nl + 1]
+    new_remainder = combined[last_nl + 1 :]
+    return (complete.decode("utf-8", errors="replace"), new_offset, new_remainder, new_total)
+
+
+def probe_relays_with_easytier_handshake(
+    candidates: Sequence[str],
+    *,
+    easytier_core_bin: Path,
+    easytier_cli_bin: Path,
+    timeout: float = 4.0,
+    max_results: int = 3,
+    require_public_ip: bool = True,
+) -> list[tuple[str, float]]:
+    """Probe relay candidates using a real unprivileged `easytier-core --no-tun` handshake.
+
+    Returns up to `max_results` `(uri, lat_ms)` tuples sorted ascending by `lat_ms`.
+    When `require_public_ip=True`, every candidate is DNS-resolved and verified against
+    `_is_public_ip()` before spawning any process; non-TLS `tcp://` hostnames are pinned
+    to their verified public IP in `probe.toml` to eliminate DNS-rebinding TOCTOU, and
+    post-connect `resolved_remote_addr` is fail-closed verified as defense-in-depth.
+    """
+    limit = int(max_results)
+    if limit <= 0:
+        return []
+    step_timeout = max(0.1, float(timeout))
+
+    probe_uris: list[str] = []
+    probe_uri_to_originals: dict[str, list[str]] = {}
+    seen_originals: set[str] = set()
+    for raw in candidates:
+        try:
+            validated = validate_peer_uri(raw)
+        except ValueError:
+            continue
+        if validated in seen_originals:
+            continue
+        seen_originals.add(validated)
+
+        probe_uri = validated
+        if require_public_ip:
+            parsed = urllib.parse.urlsplit(validated)
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname
+            port = parsed.port
+            if not host or port is None:
+                continue
+            sock_type = socket.SOCK_STREAM if scheme in _TCP_PEER_SCHEMES else socket.SOCK_DGRAM
+            try:
+                infos = socket.getaddrinfo(host, port, type=sock_type)
+            except OSError:
+                continue
+            if not infos:
+                continue
+            if any(not info[4] or not _is_public_ip(str(info[4][0])) for info in infos):
+                continue
+
+            if scheme == "tcp":
+                try:
+                    ipaddress.ip_address(host)
+                    is_literal_ip = True
+                except ValueError:
+                    is_literal_ip = False
+                if not is_literal_ip:
+                    pinned_ip: str | None = None
+                    pinned_is_v6 = False
+                    for info in infos:
+                        if info[0] == socket.AF_INET and info[4]:
+                            pinned_ip = str(info[4][0])
+                            pinned_is_v6 = False
+                            break
+                    if pinned_ip is None:
+                        for info in infos:
+                            if info[0] == socket.AF_INET6 and info[4]:
+                                pinned_ip = str(info[4][0])
+                                pinned_is_v6 = True
+                                break
+                    if pinned_ip is None:
+                        continue
+                    pinned_host = f"[{pinned_ip}]" if pinned_is_v6 else pinned_ip
+                    try:
+                        probe_uri = validate_peer_uri(f"tcp://{pinned_host}:{port}")
+                    except ValueError:
+                        continue
+
+        if probe_uri not in probe_uri_to_originals:
+            probe_uri_to_originals[probe_uri] = []
+            probe_uris.append(probe_uri)
+        probe_uri_to_originals[probe_uri].append(validated)
+
+    if not probe_uris:
+        return []
+
+    candidate_set = frozenset(probe_uris)
+    base_dir: str | None = None
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        xdg_path = Path(xdg)
+        exists, is_safe = _inspect_runtime_dir(xdg_path)
+        if exists and is_safe:
+            base_dir = str(xdg_path)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="vitrine-lan-probe-", dir=base_dir))
+    proc: subprocess.Popen[bytes] | None = None
+    log_fh = None
+    try:
+        os.chmod(tmp_dir, 0o700)
+        probe_toml = tmp_dir / "probe.toml"
+        probe_log = tmp_dir / "probe.log"
+        network_name = f"vitrine-probe-{secrets.token_hex(8)}"
+        network_secret = secrets.token_urlsafe(24)
+
+        toml_lines = [
+            f"instance_name = {_toml_str('vitrine-probe')}",
+            "dhcp = true",
+            "listeners = []",
+            "",
+            "[network_identity]",
+            f"network_name = {_toml_str(network_name)}",
+            f"network_secret = {_toml_str(network_secret)}",
+        ]
+        for uri in probe_uris:
+            toml_lines.extend(["", "[[peer]]", f"uri = {_toml_str(uri)}"])
+        toml_lines.extend(
+            [
+                "",
+                "[flags]",
+                "no_tun = true",
+                "private_mode = true",
+                "enable_exit_node = false",
+                "accept_dns = false",
+                'relay_network_whitelist = ""',
+                "",
+            ]
+        )
+        _atomic_write_private(probe_toml, "\n".join(toml_lines), mode=0o600)
+
+        log_fd = os.open(
+            probe_log,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            log_fh = os.fdopen(log_fd, "wb")
+        except BaseException:
+            os.close(log_fd)
+            raise
+
+        rpc_port = _pick_free_loopback_port()
+        t_start = time.perf_counter()
+        deadline = time.monotonic() + step_timeout
+        try:
+            proc = subprocess.Popen(
+                [
+                    str(easytier_core_bin),
+                    "--disable-env-parsing",
+                    "-c",
+                    str(probe_toml),
+                    "-r",
+                    f"127.0.0.1:{rpc_port}",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError:
+            return []
+
+        first_connected_ms: dict[str, float] = {}
+        active_by_uri: dict[str, str] = {}
+        failed_uris: set[str] = set()
+        rejected_uris: set[str] = set()
+        cli_latencies: dict[str, float | None] = {}
+        log_offset = 0
+        log_remainder = b""
+        log_total_read = 0
+
+        def _snapshot(
+            remaining: float,
+            *,
+            flush_partial: bool = False,
+        ) -> dict[str, float | None]:
+            nonlocal log_offset, log_remainder, log_total_read
+            log_text, log_offset, log_remainder, log_total_read = _read_incremental_log_lines(
+                probe_log,
+                log_offset,
+                log_remainder,
+                log_total_read,
+                flush_partial=flush_partial,
+            )
+            if log_text:
+                _parse_probe_log_events(
+                    log_text,
+                    candidate_set,
+                    require_public_ip=require_public_ip,
+                    active=active_by_uri,
+                    failed=failed_uris,
+                    rejected=rejected_uris,
+                )
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            for uri in active_by_uri:
+                first_connected_ms.setdefault(uri, elapsed_ms)
+
+            lats: dict[str, float | None] = {}
+            if active_by_uri and remaining > 0.05:
+                cli_timeout = min(1.5, max(0.2, remaining))
+                try:
+                    cli_proc = subprocess.run(
+                        [
+                            str(easytier_cli_bin),
+                            "-p",
+                            f"127.0.0.1:{rpc_port}",
+                            "-o",
+                            "json",
+                            "peer",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=cli_timeout,
+                        check=False,
+                    )
+                    if cli_proc.returncode == 0 and cli_proc.stdout:
+                        lats = _parse_easytier_peer_latencies_by_id(cli_proc.stdout)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            return lats
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep_for = min(0.35, remaining)
+            time.sleep(sleep_for)
+
+            rem_after_sleep = deadline - time.monotonic()
+            exited = proc.poll() is not None
+            cli_latencies = _snapshot(max(0.2, rem_after_sleep), flush_partial=exited)
+            if exited:
+                break
+            all_settled = True
+            for uri in probe_uris:
+                if uri in rejected_uris:
+                    continue
+                peer_id = active_by_uri.get(uri)
+                if peer_id is not None and cli_latencies.get(peer_id) is not None:
+                    continue
+                if uri in failed_uris and uri not in active_by_uri:
+                    continue
+                all_settled = False
+                break
+            if all_settled:
+                break
+
+        if proc.poll() is None:
+            final_lats = _snapshot(0.5, flush_partial=True)
+            if final_lats:
+                cli_latencies = final_lats
+
+        results: list[tuple[str, float]] = []
+        for probe_uri, peer_id in active_by_uri.items():
+            if probe_uri in rejected_uris:
+                continue
+            if peer_id not in cli_latencies:
+                continue
+            lat_ms = cli_latencies[peer_id]
+            if lat_ms is None:
+                lat_ms = first_connected_ms.get(probe_uri, step_timeout * 1000.0)
+            for orig_uri in probe_uri_to_originals.get(probe_uri, (probe_uri,)):
+                results.append((orig_uri, float(lat_ms)))
+
+        results.sort(key=lambda item: item[1])
+        return results[:limit]
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            except OSError:
+                pass
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except OSError:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def select_best_public_relays(
     candidates: Sequence[str] | None = None,
     *,
     include_dynamic: bool = True,
-    timeout: float = 2.0,
+    timeout: float = 3.5,
+    max_relays: int = 3,
     max_workers: int = 8,
-) -> tuple[str, float]:
-    """Probe public community relay candidates in parallel and return `(best_uri, rtt_ms)`.
+    easytier_core_bin: Path | None = None,
+    easytier_cli_bin: Path | None = None,
+) -> list[tuple[str, float]]:
+    """Probe public community relay candidates and return up to `max_relays` `(uri, rtt_ms)` pairs.
 
-    Only connects to globally routable public IPs (`require_public_ip=True`). Falls back
-    to `discover_community_relays()` only when all initial candidates fail and
-    `include_dynamic=True`. Raises `RelayUnreachableError` if no live relay is found.
+    When both `easytier_core_bin` and `easytier_cli_bin` are provided, performs real
+    EasyTier handshake probing (`probe_relays_with_easytier_handshake`). Otherwise falls
+    back to parallel TCP connect probing (`probe_relay_latency`). Only connects to
+    globally routable public IPs (`require_public_ip=True`). Raises `RelayUnreachableError`
+    if no live relay is found.
     """
     step_timeout = max(0.1, float(timeout))
+    limit = max(1, int(max_relays))
+    target_min = min(2, limit)
     workers = max(1, min(16, int(max_workers)))
 
     initial_raw = COMMUNITY_RELAY_SEEDS if candidates is None else candidates
@@ -762,6 +1231,47 @@ def select_fastest_public_relay(
         if validated not in seen_initial:
             seen_initial.add(validated)
             initial_pool.append(validated)
+
+    best_by_uri: dict[str, float] = {}
+
+    def _merge(items: Sequence[tuple[str, float]]) -> None:
+        for uri, rtt_ms in items:
+            prev = best_by_uri.get(uri)
+            if prev is None or rtt_ms < prev:
+                best_by_uri[uri] = rtt_ms
+
+    if easytier_core_bin is not None and easytier_cli_bin is not None:
+        _merge(
+            probe_relays_with_easytier_handshake(
+                initial_pool,
+                easytier_core_bin=easytier_core_bin,
+                easytier_cli_bin=easytier_cli_bin,
+                timeout=step_timeout,
+                max_results=limit,
+                require_public_ip=True,
+            )
+        )
+        if len(best_by_uri) < target_min and include_dynamic:
+            dyn_timeout = min(3.0, max(1.0, step_timeout))
+            discovered = discover_community_relays(timeout=dyn_timeout)
+            extra = [uri for uri in discovered if uri not in seen_initial]
+            if extra:
+                _merge(
+                    probe_relays_with_easytier_handshake(
+                        extra,
+                        easytier_core_bin=easytier_core_bin,
+                        easytier_cli_bin=easytier_cli_bin,
+                        timeout=step_timeout,
+                        max_results=limit,
+                        require_public_ip=True,
+                    )
+                )
+        ranked = sorted(best_by_uri.items(), key=lambda item: item[1])[:limit]
+        if ranked:
+            return ranked
+        raise RelayUnreachableError(
+            "No reachable public community relay nodes passed EasyTier handshake"
+        )
 
     def _probe_pool(pool: Sequence[str]) -> tuple[list[tuple[str, float]], list[str]]:
         if not pool:
@@ -794,20 +1304,49 @@ def select_fastest_public_relay(
         return (successes, failures)
 
     successes, failures = _probe_pool(initial_pool)
-    if successes:
-        return min(successes, key=lambda item: item[1])
+    _merge(successes)
 
-    if include_dynamic:
+    if len(best_by_uri) < target_min and include_dynamic:
         dyn_timeout = min(3.0, max(1.0, step_timeout * 1.5))
         discovered = discover_community_relays(timeout=dyn_timeout)
         extra = [uri for uri in discovered if uri not in seen_initial]
         dyn_successes, dyn_failures = _probe_pool(extra)
         failures.extend(dyn_failures)
-        if dyn_successes:
-            return min(dyn_successes, key=lambda item: item[1])
+        _merge(dyn_successes)
+
+    ranked = sorted(best_by_uri.items(), key=lambda item: item[1])[:limit]
+    if ranked:
+        return ranked
 
     summary = "; ".join(failures[:5]) if failures else "no candidates available"
     raise RelayUnreachableError(f"No reachable public community relay nodes: {summary}")
+
+
+def select_fastest_public_relay(
+    candidates: Sequence[str] | None = None,
+    *,
+    include_dynamic: bool = True,
+    timeout: float = 2.0,
+    max_workers: int = 8,
+    easytier_core_bin: Path | None = None,
+    easytier_cli_bin: Path | None = None,
+) -> tuple[str, float]:
+    """Probe public community relay candidates in parallel and return `(best_uri, rtt_ms)`.
+
+    Only connects to globally routable public IPs (`require_public_ip=True`). Falls back
+    to `discover_community_relays()` only when all initial candidates fail and
+    `include_dynamic=True`. Raises `RelayUnreachableError` if no live relay is found.
+    """
+    results = select_best_public_relays(
+        candidates,
+        include_dynamic=include_dynamic,
+        timeout=timeout,
+        max_relays=1,
+        max_workers=max_workers,
+        easytier_core_bin=easytier_core_bin,
+        easytier_cli_bin=easytier_cli_bin,
+    )
+    return results[0]
 
 
 def verify_relays_reachable(
@@ -846,11 +1385,14 @@ def resolve_auto_room_params(
     relays: Sequence[str] = (),
     default_relay: str = "",
     verify_relays: bool = True,
-    relay_timeout: float = 2.0,
+    relay_timeout: float | None = None,
     listen_port: int = DEFAULT_LISTEN_PORT,
     host_endpoints: Sequence[str] = (),
     allow_public_discovery: bool = True,
     include_dynamic_relays: bool = True,
+    easytier_core_bin: Path | None = None,
+    easytier_cli_bin: Path | None = None,
+    max_public_relays: int = 3,
 ) -> AutoRoomResolution:
     """
     Resolve `auto` room creation mode into a concrete `LanMode`, host endpoints, and relays.
@@ -902,17 +1444,24 @@ def resolve_auto_room_params(
     )
     if not candidates:
         if allow_public_discovery:
-            best_uri, best_rtt_ms = select_fastest_public_relay(
+            has_et_bins = easytier_core_bin is not None and easytier_cli_bin is not None
+            effective_timeout = (
+                relay_timeout if relay_timeout is not None else (3.5 if has_et_bins else 2.0)
+            )
+            selected = select_best_public_relays(
                 include_dynamic=include_dynamic_relays,
-                timeout=relay_timeout,
+                timeout=effective_timeout,
+                max_relays=max_public_relays,
+                easytier_core_bin=easytier_core_bin,
+                easytier_cli_bin=easytier_cli_bin,
             )
             return AutoRoomResolution(
                 mode="community_relay",
                 host_endpoints=(),
                 reachability=actual_report,
                 fallback_reason="public_relay",
-                relays=(best_uri,),
-                relay_rtt_ms=best_rtt_ms,
+                relays=tuple(uri for uri, _ in selected),
+                relay_rtt_ms=selected[0][1],
             )
         raise RelayRequiredError(
             "Behind NAT/CGNAT without UPnP or global IPv6: a relay node (own VPS or working "
@@ -921,7 +1470,8 @@ def resolve_auto_room_params(
         )
 
     if verify_relays:
-        usable = verify_relays_reachable(candidates, timeout=relay_timeout)
+        verify_timeout = relay_timeout if relay_timeout is not None else 2.0
+        usable = verify_relays_reachable(candidates, timeout=verify_timeout)
     else:
         usable = list(_dedupe_validated_peers(candidates))
 
@@ -940,13 +1490,16 @@ def generate_room_config(
     relays: Sequence[str] = (),
     default_relay: str = "",
     verify_relays: bool = True,
-    relay_timeout: float = 2.0,
+    relay_timeout: float | None = None,
     room_name: str = "",
     listen_port: int = DEFAULT_LISTEN_PORT,
     host_endpoints: Sequence[str] = (),
     reachability: ReachabilityReport | None = None,
     allow_public_discovery: bool = True,
     include_dynamic_relays: bool = True,
+    easytier_core_bin: Path | None = None,
+    easytier_cli_bin: Path | None = None,
+    max_public_relays: int = 3,
 ) -> LanRoomConfig:
     """
     Generate a fresh high-entropy LAN room configuration.
@@ -973,6 +1526,9 @@ def generate_room_config(
             host_endpoints=host_endpoints,
             allow_public_discovery=allow_public_discovery,
             include_dynamic_relays=include_dynamic_relays,
+            easytier_core_bin=easytier_core_bin,
+            easytier_cli_bin=easytier_cli_bin,
+            max_public_relays=max_public_relays,
         )
         validated_mode = resolution.mode
         effective_endpoints: Sequence[str] = resolution.host_endpoints
@@ -1158,11 +1714,12 @@ def render_easytier_toml(
     port = _validate_listen_port(cfg.listen_port)
     validated_peers = _dedupe_validated_peers(cfg.peers)
 
-    clean_host = _sanitize_hostname(hostname)
     lines: list[str] = [
         f"instance_name = {_toml_str('vitrine-lan')}",
-        f"hostname = {_toml_str(clean_host)}",
     ]
+    if hostname is not None or not for_windows:
+        clean_host = _sanitize_hostname(hostname)
+        lines.append(f"hostname = {_toml_str(clean_host)}")
 
     if is_host and not for_windows:
         lines.append(f"ipv4 = {_toml_str(cfg.host_cidr)}")
@@ -1170,8 +1727,6 @@ def render_easytier_toml(
         listeners = [
             f"tcp://0.0.0.0:{port}",
             f"udp://0.0.0.0:{port}",
-            f"tcp://[::]:{port}",
-            f"udp://[::]:{port}",
         ]
         listeners_lit = ", ".join(_toml_str(item) for item in listeners)
         lines.append(f"listeners = [{listeners_lit}]")
@@ -1677,25 +2232,28 @@ def _parse_optional_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        fval = float(value)
+        try:
+            fval = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
         return fval if math.isfinite(fval) else None
     text = str(value).strip()
     if not text or text == "-":
         return None
     try:
         fval = float(text)
-    except ValueError:
+    except (TypeError, ValueError, OverflowError):
         return None
     return fval if math.isfinite(fval) else None
 
 
 def parse_easytier_peers_json(raw: str) -> list[PeerInfo]:
     """Resiliently parse JSON output of `easytier-cli -o json peer`."""
-    if not raw or not raw.strip():
+    if not raw or len(raw) > _CLI_JSON_MAX_BYTES or not raw.strip():
         return []
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         return []
 
     rows: list[Any] = []

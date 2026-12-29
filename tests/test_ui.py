@@ -1580,9 +1580,25 @@ def test_lan_dialog_relay_required_expander_persistence_and_white_ipv4_port(
     )
     monkeypatch.setattr("vitrine.ui.lan_dialog.probe_reachability", lambda **_kw: nat_report)
     monkeypatch.setattr("vitrine.core.lan.probe_reachability", lambda **_kw: nat_report)
+    fake_core_bin = tmp_path / "bin" / "easytier-core"
+    fake_cli_bin = tmp_path / "bin" / "easytier-cli"
     monkeypatch.setattr(
-        "vitrine.core.lan.select_fastest_public_relay",
-        lambda **_kw: ("tcp://et.basd1.de:11010", 84.6),
+        rt_mgr,
+        "get_easytier_binaries",
+        lambda: (fake_core_bin, fake_cli_bin),
+    )
+    seen_pub_bins: list[tuple[Any, Any]] = []
+
+    def _fake_select_best_auto(**kw: Any) -> list[tuple[str, float]]:
+        seen_pub_bins.append((kw.get("easytier_core_bin"), kw.get("easytier_cli_bin")))
+        return [
+            ("tcp://et.basd1.de:11010", 84.6),
+            ("tcp://et1.fuis.top:11010", 140.2),
+        ]
+
+    monkeypatch.setattr(
+        "vitrine.core.lan.select_best_public_relays",
+        _fake_select_best_auto,
     )
 
     dlg_pub = LanDialog(paths, rt_mgr, lan_mgr)
@@ -1628,16 +1644,29 @@ def test_lan_dialog_relay_required_expander_persistence_and_white_ipv4_port(
     assert dlg_pub._main_stack.get_visible_child_name() == "active"
     assert dlg_pub._advanced_expander.get_expanded() is False
     assert started_pub_cfgs[-1].mode == "community_relay"
-    assert started_pub_cfgs[-1].peers == ("tcp://et.basd1.de:11010",)
+    assert started_pub_cfgs[-1].peers == (
+        "tcp://et.basd1.de:11010",
+        "tcp://et1.fuis.top:11010",
+    )
+    assert seen_pub_bins[-1] == (fake_core_bin, fake_cli_bin)
     assert load_config(paths).settings.lan_default_relay == ""
     assert any("85" in msg and "E2EE" in msg for msg in pub_toasts)
     dlg_pub.emit("closed")
     _drain_main_loop()
 
-    # 2b. community_relay with empty relay field auto-selects public node without overwriting lan_default_relay
+    # 2b. community_relay with empty relay field auto-selects public nodes without overwriting lan_default_relay
+    seen_comm_bins: list[tuple[Any, Any]] = []
+
+    def _fake_select_best_comm(**kw: Any) -> list[tuple[str, float]]:
+        seen_comm_bins.append((kw.get("easytier_core_bin"), kw.get("easytier_cli_bin")))
+        return [
+            ("tcp://et1.fuis.top:11010", 37.1),
+            ("tcp://et.basd1.de:11010", 92.5),
+        ]
+
     monkeypatch.setattr(
-        "vitrine.ui.lan_dialog.select_fastest_public_relay",
-        lambda **_kw: ("tcp://et1.fuis.top:11010", 37.1),
+        "vitrine.ui.lan_dialog.select_best_public_relays",
+        _fake_select_best_comm,
     )
     dlg_comm = LanDialog(paths, rt_mgr, lan_mgr)
     _drain_main_loop()
@@ -1670,7 +1699,11 @@ def test_lan_dialog_relay_required_expander_persistence_and_white_ipv4_port(
 
     assert dlg_comm._main_stack.get_visible_child_name() == "active"
     assert started_comm_cfgs[-1].mode == "community_relay"
-    assert started_comm_cfgs[-1].peers == ("tcp://et1.fuis.top:11010",)
+    assert started_comm_cfgs[-1].peers == (
+        "tcp://et1.fuis.top:11010",
+        "tcp://et.basd1.de:11010",
+    )
+    assert seen_comm_bins[-1] == (fake_core_bin, fake_cli_bin)
     assert load_config(paths).settings.lan_default_relay == ""
     assert any("37" in msg and "E2EE" in msg for msg in comm_toasts)
     dlg_comm.emit("closed")
@@ -1681,7 +1714,7 @@ def test_lan_dialog_relay_required_expander_persistence_and_white_ipv4_port(
     from vitrine.core.lan import RelayUnreachableError
 
     monkeypatch.setattr(
-        "vitrine.core.lan.select_fastest_public_relay",
+        "vitrine.core.lan.select_best_public_relays",
         lambda **_kw: (_ for _ in ()).throw(RelayUnreachableError("all public nodes down")),
     )
     dlg_nat = LanDialog(paths, rt_mgr, lan_mgr)

@@ -32,7 +32,7 @@ from vitrine.core.lan import (
     probe_reachability,
     render_easytier_toml,
     resolve_auto_room_params,
-    select_fastest_public_relay,
+    select_best_public_relays,
 )
 from vitrine.core.paths import AppPaths, resolve_paths
 from vitrine.core.prefix import (
@@ -245,12 +245,13 @@ def _cmd_lan_create(
     verify_relays: bool = True,
     allow_public_discovery: bool = True,
 ) -> int:
-    if auto_install:
-        rt_mgr = RuntimeManager(paths)
-        if rt_mgr.get_easytier_binaries() is None:
-            install_rc = _cmd_lan_install(paths)
-            if install_rc != 0:
-                return install_rc
+    rt_mgr = RuntimeManager(paths)
+    if auto_install and rt_mgr.get_easytier_binaries() is None:
+        install_rc = _cmd_lan_install(paths)
+        if install_rc != 0:
+            return install_rc
+    bins = rt_mgr.get_easytier_binaries()
+    core_bin, cli_bin = bins if bins is not None else (None, None)
 
     try:
         default_relay = load_config(paths).settings.lan_default_relay
@@ -278,8 +279,12 @@ def _cmd_lan_create(
                 raise RelayRequiredError(
                     "community_relay mode requires --relay when --no-public-relay is set."
                 )
-            best_uri, relay_rtt_ms = select_fastest_public_relay()
-            effective_relays = [best_uri]
+            best_relays = select_best_public_relays(
+                easytier_core_bin=core_bin,
+                easytier_cli_bin=cli_bin,
+            )
+            effective_relays = [uri for uri, _ in best_relays]
+            relay_rtt_ms = best_relays[0][1]
             already_verified_relay = True
 
         resolution = resolve_auto_room_params(
@@ -291,6 +296,8 @@ def _cmd_lan_create(
             listen_port=port,
             host_endpoints=host_endpoints,
             allow_public_discovery=allow_public_discovery,
+            easytier_core_bin=core_bin,
+            easytier_cli_bin=cli_bin,
         )
         if resolution.relay_rtt_ms is not None:
             relay_rtt_ms = resolution.relay_rtt_ms

@@ -4,6 +4,14 @@ All notable changes to Vitrine are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-30
+
+### Fixed
+
+- Verified public community relays using a real unprivileged `easytier-core --no-tun` protocol handshake probe (`probe_relays_with_easytier_handshake` / `select_best_public_relays`) and attached up to 3 verified relays for automatic failover instead of trusting bare TCP connects.
+- Omitted the Linux host's `hostname` from exported Windows `.toml` configs by default so Windows peers appear under their own machine names.
+- Fixed Linux host `listeners` dual-stack conflict (`0.0.0.0` + `[::]`) that caused `Address in use` log spam in `easytier.log`.
+
 ## [0.2.2] - 2026-12-29
 
 ### Fixed
