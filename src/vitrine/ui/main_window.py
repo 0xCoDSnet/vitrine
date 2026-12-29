@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import shlex
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from vitrine.core.config import (
     DXVK_VSYNC_MODES,
     RENDERERS,
     WINDOW_MODES,
+    AppSettings,
     GameEntry,
     LibraryConfig,
     load_config,
@@ -25,6 +28,7 @@ from vitrine.core.config import (
     update_config,
 )
 from vitrine.core.display import detect_resolutions, format_resolution
+from vitrine.core.lan import LanManager, LanRoomConfig, LanRoomStore, LanStatus
 from vitrine.core.paths import AppPaths
 from vitrine.core.prefix import (
     clone_prefix_cow,
@@ -33,9 +37,16 @@ from vitrine.core.prefix import (
     resolve_managed_prefix,
     stop_prefix,
 )
+from vitrine.core.updater import (
+    AppUpdateInfo,
+    RuntimeApplyResult,
+    UpdateManager,
+    UpdateReport,
+    build_restart_argv,
+)
 from vitrine.i18n import t
 from vitrine.runners.base import RunnerRegistry
-from vitrine.runners.manager import RuntimeManager
+from vitrine.runners.manager import ReleaseAsset, RuntimeManager
 from vitrine.ui import (
     APP_ID,
     GITHUB_URL,
@@ -62,7 +73,15 @@ from vitrine.ui.dialogs import (
     PreferencesDialog,
 )
 from vitrine.ui.installer_dialog import InstallerDialog
+from vitrine.ui.lan_dialog import LanDialog
 from vitrine.ui.runtime_dialog import RuntimeDialog
+
+_KIND_DISPLAY: dict[str, str] = {
+    "wine": "Wine",
+    "dxvk": "DXVK",
+    "vkd3d": "VKD3D-Proton",
+    "easytier": "EasyTier",
+}
 
 
 class _GameSidebarRow(Gtk.ListBoxRow):
@@ -145,6 +164,14 @@ class MainWindow(Adw.ApplicationWindow):
             default_height=700,
         )
         self.paths = paths
+        self.runtime_manager = RuntimeManager(paths)
+        self.update_manager = UpdateManager(paths, self.runtime_manager)
+        self.lan_manager = LanManager(paths, self.runtime_manager)
+        self.lan_room_store = LanRoomStore(paths)
+        self._active_lan_room: LanRoomConfig | None = None
+        self._lan_connected: bool = False
+        self._lan_started_by_app: bool = False
+        self._destroyed: bool = False
         self._config: LibraryConfig = load_config(paths)
         self._selected_game_id: str | None = None
         self._running_map: dict[str, bool] = {}
@@ -152,7 +179,13 @@ class MainWindow(Adw.ApplicationWindow):
         self._loading_game = False
         self._poll_in_flight = False
         self._poll_source_id: int = 0
+        self._update_check_timer_id: int = 0
         self._save_debounce_id: int = 0
+        self._auto_setup_busy: bool = False
+        self._update_busy: bool = False
+        self._pending_update_report: UpdateReport | None = None
+        self._pending_app_update: AppUpdateInfo | None = None
+        self._update_ready_restart: bool = False
         self._res_keys: list[str] = []
         self._runner_keys: list[str] = []
 
@@ -161,9 +194,22 @@ class MainWindow(Adw.ApplicationWindow):
         self._setup_drop_target()
         self._refresh_runner_banner()
         self._reload_library()
+        self._refresh_lan_status_async()
 
         self._poll_source_id = GLib.timeout_add_seconds(2, self._on_poll_timeout)
+        if (
+            self.settings.auto_check_updates
+            and os.environ.get("VITRINE_NO_AUTO_UPDATE") != "1"
+        ):
+            self._update_check_timer_id = GLib.timeout_add_seconds(
+                3, self._on_startup_update_check
+            )
+        self.connect("close-request", self._on_close_request)
         self.connect("destroy", self._on_destroy)
+
+    @property
+    def settings(self) -> AppSettings:
+        return self._config.settings
 
     # ------------------------------------------------------------------
     # Actions
@@ -173,7 +219,9 @@ class MainWindow(Adw.ApplicationWindow):
         actions = [
             ("install-game", lambda _a, _p: self.open_installer_dialog()),
             ("add-game", lambda _a, _p: self.open_add_game_dialog()),
+            ("open-lan", lambda _a, _p: self.open_lan_dialog()),
             ("open-runtimes", lambda _a, _p: self.open_runtime_dialog()),
+            ("check-updates", lambda _a, _p: self.check_for_updates(force=True)),
             ("open-preferences", lambda _a, _p: self.open_preferences_dialog()),
             ("open-about", lambda _a, _p: self.open_about_dialog()),
             ("hero-open-prefix", lambda _a, _p: self._on_open_prefix_folder()),
@@ -278,7 +326,9 @@ class MainWindow(Adw.ApplicationWindow):
 
         header = Adw.HeaderBar()
         app_menu = Gio.Menu()
+        app_menu.append(t("menu.lan"), "win.open-lan")
         app_menu.append(t("menu.runtime_manager"), "win.open-runtimes")
+        app_menu.append(t("menu.check_updates"), "win.check-updates")
         app_menu.append(t("menu.preferences"), "win.open-preferences")
         app_menu.append(t("menu.about"), "win.open-about")
 
@@ -287,17 +337,33 @@ class MainWindow(Adw.ApplicationWindow):
             menu_model=app_menu,
         )
         header.pack_end(menu_btn)
+
+        self._lan_btn = Gtk.Button(
+            icon_name="network-workgroup-symbolic",
+            tooltip_text=t("menu.lan_tooltip"),
+        )
+        self._lan_btn.connect("clicked", lambda _b: self.open_lan_dialog())
+        header.pack_end(self._lan_btn)
         toolbar.add_top_bar(header)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
-        # Missing Wine runner banner
-        self._runner_banner = Adw.Banner(
-            title=t("banner.no_runner"),
-            button_label=t("banner.open_runtimes"),
+        # Smart update banner (above missing-runner banner)
+        self._update_banner = Adw.Banner(
+            title="",
+            button_label="",
             revealed=False,
         )
-        self._runner_banner.connect("button-clicked", lambda _b: self.open_runtime_dialog())
+        self._update_banner.connect("button-clicked", self._on_update_banner_clicked)
+        outer.append(self._update_banner)
+
+        # Missing Wine runner 1-click auto-setup banner
+        self._runner_banner = Adw.Banner(
+            title=t("banner.no_runner"),
+            button_label=t("banner.setup_auto_btn"),
+            revealed=False,
+        )
+        self._runner_banner.connect("button-clicked", self._on_auto_setup_clicked)
         outer.append(self._runner_banner)
 
         self._content_stack = Gtk.Stack()
@@ -697,6 +763,422 @@ class MainWindow(Adw.ApplicationWindow):
         has_runner = RunnerRegistry(self.paths).resolve("auto") is not None
         self._runner_banner.set_revealed(not has_runner)
 
+    def _refresh_runners(self) -> None:
+        self._refresh_runner_banner()
+        self._populate_runner_combo()
+        if self._selected_game_id:
+            game = self._config.games.get(self._selected_game_id)
+            if game is not None:
+                self._loading_game = True
+                select_combo_key(self._runner_combo, self._runner_keys, game.runner)
+                self._loading_game = False
+
+    # ------------------------------------------------------------------
+    # 1-Click Auto-Setup & Automatic Updates
+    # ------------------------------------------------------------------
+
+    def _on_auto_setup_clicked(self, _banner: Adw.Banner) -> None:
+        if self._auto_setup_busy or self._destroyed:
+            return
+        self._auto_setup_busy = True
+        self._runner_banner.set_sensitive(False)
+        self._runner_banner.set_title(t("banner.setup_starting"))
+
+        def _progress(
+            step: int,
+            total_steps: int,
+            kind: str,
+            downloaded: int,
+            total: int,
+        ) -> None:
+            def _ui() -> bool:
+                if self._destroyed:
+                    return False
+                kind_name = _KIND_DISPLAY.get(kind, kind.upper())
+                if total > 0:
+                    pct = min(100, int((downloaded / float(total)) * 100))
+                    self._runner_banner.set_title(
+                        t(
+                            "banner.setup_progress",
+                            kind=kind_name,
+                            step=step,
+                            total=total_steps,
+                            percent=pct,
+                        )
+                    )
+                else:
+                    self._runner_banner.set_title(
+                        t(
+                            "banner.setup_progress_size",
+                            kind=kind_name,
+                            step=step,
+                            total=total_steps,
+                            size=format_bytes(downloaded),
+                        )
+                    )
+                return False
+
+            GLib.idle_add(_ui)
+
+        def _work() -> list[ReleaseAsset]:
+            return self.update_manager.auto_setup_gaming_runtimes(progress_cb=_progress)
+
+        def _done(assets: list[ReleaseAsset]) -> None:
+            if self._destroyed:
+                return
+            self._auto_setup_busy = False
+            self._runner_banner.set_sensitive(True)
+            self._runner_banner.set_title(t("banner.no_runner"))
+            self._runner_banner.set_button_label(t("banner.setup_auto_btn"))
+            self._refresh_runners()
+            if assets:
+                items = ", ".join(
+                    f"{_KIND_DISPLAY.get(a.kind, a.kind.upper())} {a.tag}" for a in assets
+                )
+                self.show_toast(t("toast.setup_complete", items=items))
+            else:
+                self.show_toast(t("toast.setup_already_ready"))
+
+        def _err(exc: Exception) -> None:
+            if self._destroyed:
+                return
+            self._auto_setup_busy = False
+            self._runner_banner.set_sensitive(True)
+            self._runner_banner.set_title(t("banner.no_runner"))
+            self._runner_banner.set_button_label(t("banner.setup_auto_btn"))
+            self.show_toast(t("toast.setup_failed", error=str(exc)))
+
+        run_in_thread(_work, on_done=_done, on_error=_err)
+
+    def _on_startup_update_check(self) -> bool:
+        self._update_check_timer_id = 0
+        if self._destroyed:
+            return False
+        self._start_update_check(force=False, manual=False)
+        return False
+
+    def check_for_updates(self, *, force: bool = True) -> None:
+        """Manually trigger an update check for Vitrine and installed runtimes."""
+        self._start_update_check(force=force, manual=True)
+
+    def _start_update_check(self, *, force: bool = False, manual: bool = False) -> None:
+        if self._destroyed or self._update_busy:
+            return
+        self._config = load_config(self.paths)
+        auto_update_runtimes = self.settings.auto_update_runtimes
+        self._update_busy = True
+        if manual:
+            self.show_toast(t("update.toast_checking"))
+
+        def _work() -> tuple[UpdateReport, RuntimeApplyResult | None]:
+            report = self.update_manager.check_updates(force=force, include_runtimes=True)
+            rt_result: RuntimeApplyResult | None = None
+            has_rt_updates = any(item.is_update for item in report.runtimes)
+            if auto_update_runtimes and has_rt_updates:
+                rt_result = self.update_manager.apply_runtime_updates(
+                    report,
+                    is_busy_cb=lambda: any(dict(self._running_map).values()),
+                    is_lan_active_cb=self.lan_manager.is_running,
+                )
+            return report, rt_result
+
+        def _done(result: tuple[UpdateReport, RuntimeApplyResult | None]) -> None:
+            if self._destroyed:
+                return
+            self._update_busy = False
+            report, rt_result = result
+            self._pending_update_report = report
+
+            if rt_result is not None and rt_result.updated:
+                tag_by_kind = {r.kind: r.latest_asset.tag for r in report.runtimes}
+                items = ", ".join(
+                    f"{_KIND_DISPLAY.get(k, k.upper())} {tag_by_kind.get(k, '')}".strip()
+                    for k in rt_result.updated
+                )
+                self._refresh_runners()
+                if rt_result.easytier_needs_cap_refresh:
+                    self.show_toast(t("update.toast_runtimes_updated_cap", items=items))
+                else:
+                    self.show_toast(t("update.toast_runtimes_updated", items=items))
+
+            if report.app is not None:
+                self._pending_app_update = report.app
+                if not self._update_ready_restart:
+                    self._configure_app_update_banner(report.app)
+                return
+
+            self._pending_app_update = None
+            pending_runtimes = [r for r in report.runtimes if r.is_update]
+            if not self._update_ready_restart and not auto_update_runtimes and pending_runtimes:
+                items = ", ".join(
+                    f"{_KIND_DISPLAY.get(r.kind, r.kind.upper())} {r.latest_asset.tag}"
+                    for r in pending_runtimes
+                )
+                self._update_banner.set_title(t("update.banner_runtimes_available", items=items))
+                self._update_banner.set_button_label(t("update.btn_update_runtimes"))
+                self._update_banner.set_revealed(True)
+                return
+
+            if not self._update_ready_restart:
+                self._update_banner.set_revealed(False)
+            if manual:
+                if report.error and not (rt_result and rt_result.updated):
+                    self.show_toast(t("update.toast_check_failed", error=report.error))
+                elif not (rt_result and rt_result.updated):
+                    self.show_toast(t("update.toast_up_to_date"))
+
+        def _err(exc: Exception) -> None:
+            if self._destroyed:
+                return
+            self._update_busy = False
+            if manual:
+                self.show_toast(t("update.toast_check_failed", error=str(exc)))
+
+        run_in_thread(_work, on_done=_done, on_error=_err)
+
+    def _configure_app_update_banner(self, info: AppUpdateInfo) -> None:
+        self._update_banner.set_title(t("update.banner_available", version=info.latest_version))
+        if info.install_mode == "user_install":
+            self._update_banner.set_button_label(t("update.btn_update_now"))
+        elif info.install_mode == "system_package" and info.package_download_url:
+            self._update_banner.set_button_label(t("update.btn_download_pkg"))
+        else:
+            self._update_banner.set_button_label(t("update.btn_open_release"))
+        self._update_banner.set_sensitive(True)
+        self._update_banner.set_revealed(True)
+
+    def _on_update_banner_clicked(self, _banner: Adw.Banner) -> None:
+        if self._destroyed:
+            return
+        if self._update_ready_restart:
+            self._restart_application()
+            return
+        if self._update_busy:
+            return
+
+        if self._pending_app_update is not None:
+            info = self._pending_app_update
+            if info.install_mode == "user_install":
+                self._apply_app_update_async(info)
+            elif info.install_mode == "system_package" and info.package_download_url:
+                self._download_system_package_async(info)
+            else:
+                try:
+                    Gio.AppInfo.launch_default_for_uri(info.release_url, None)
+                except GLib.Error as exc:
+                    self.show_toast(t("toast.open_failed", path=info.release_url, error=str(exc)))
+            return
+
+        if self._pending_update_report is not None and any(
+            r.is_update for r in self._pending_update_report.runtimes
+        ):
+            self._apply_runtime_updates_async(self._pending_update_report)
+
+    def _apply_app_update_async(self, info: AppUpdateInfo) -> None:
+        if self._update_busy or self._destroyed:
+            return
+        self._update_busy = True
+        self._update_banner.set_sensitive(False)
+        self._update_banner.set_title(t("update.banner_installing", version=info.latest_version))
+
+        def _progress(downloaded: int, total: int) -> None:
+            def _ui() -> bool:
+                if self._destroyed:
+                    return False
+                if total > 0:
+                    pct = min(100, int((downloaded / float(total)) * 100))
+                    self._update_banner.set_title(
+                        t(
+                            "update.banner_downloading",
+                            version=info.latest_version,
+                            percent=pct,
+                        )
+                    )
+                else:
+                    self._update_banner.set_title(
+                        t(
+                            "update.banner_downloading_size",
+                            version=info.latest_version,
+                            size=format_bytes(downloaded),
+                        )
+                    )
+                return False
+
+            GLib.idle_add(_ui)
+
+        def _work() -> Path:
+            return self.update_manager.apply_app_update(info, progress_cb=_progress)
+
+        def _done(_installed_path: Path) -> None:
+            if self._destroyed:
+                return
+            self._update_busy = False
+            self._update_ready_restart = True
+            self._update_banner.set_sensitive(True)
+            self._update_banner.set_title(
+                t("update.banner_ready_restart", version=info.latest_version)
+            )
+            self._update_banner.set_button_label(t("update.btn_restart"))
+            self._update_banner.set_revealed(True)
+
+        def _err(exc: Exception) -> None:
+            if self._destroyed:
+                return
+            self._update_busy = False
+            self._configure_app_update_banner(info)
+            self.show_toast(t("update.toast_apply_failed", error=str(exc)))
+
+        run_in_thread(_work, on_done=_done, on_error=_err)
+
+    def _download_system_package_async(self, info: AppUpdateInfo) -> None:
+        if self._update_busy or self._destroyed:
+            return
+        self._update_busy = True
+        self._update_banner.set_sensitive(False)
+        self._update_banner.set_title(
+            t("update.banner_downloading", version=info.latest_version, percent=0)
+        )
+
+        def _progress(downloaded: int, total: int) -> None:
+            def _ui() -> bool:
+                if self._destroyed:
+                    return False
+                if total > 0:
+                    pct = min(100, int((downloaded / float(total)) * 100))
+                    self._update_banner.set_title(
+                        t(
+                            "update.banner_downloading",
+                            version=info.latest_version,
+                            percent=pct,
+                        )
+                    )
+                else:
+                    self._update_banner.set_title(
+                        t(
+                            "update.banner_downloading_size",
+                            version=info.latest_version,
+                            size=format_bytes(downloaded),
+                        )
+                    )
+                return False
+
+            GLib.idle_add(_ui)
+
+        def _work() -> tuple[Path, str]:
+            return self.update_manager.download_system_package(info, progress_cb=_progress)
+
+        def _done(result: tuple[Path, str]) -> None:
+            if self._destroyed:
+                return
+            self._update_busy = False
+            pkg_path, install_cmd = result
+            copy_text_to_clipboard(self, install_cmd)
+            self._configure_app_update_banner(info)
+            self.show_toast(
+                t("update.toast_pkg_downloaded", path=str(pkg_path), cmd=install_cmd)
+            )
+
+        def _err(exc: Exception) -> None:
+            if self._destroyed:
+                return
+            self._update_busy = False
+            self._configure_app_update_banner(info)
+            self.show_toast(t("update.toast_apply_failed", error=str(exc)))
+
+        run_in_thread(_work, on_done=_done, on_error=_err)
+
+    def _apply_runtime_updates_async(self, report: UpdateReport) -> None:
+        if self._update_busy or self._destroyed:
+            return
+        self._update_busy = True
+        self._update_banner.set_sensitive(False)
+
+        def _progress(kind: str, downloaded: int, total: int) -> None:
+            def _ui() -> bool:
+                if self._destroyed:
+                    return False
+                kind_name = _KIND_DISPLAY.get(kind, kind.upper())
+                if total > 0:
+                    pct = min(100, int((downloaded / float(total)) * 100))
+                    self._update_banner.set_title(
+                        t("update.banner_updating_runtimes", kind=kind_name, percent=pct)
+                    )
+                else:
+                    self._update_banner.set_title(
+                        t(
+                            "update.banner_updating_runtimes_size",
+                            kind=kind_name,
+                            size=format_bytes(downloaded),
+                        )
+                    )
+                return False
+
+            GLib.idle_add(_ui)
+
+        def _work() -> RuntimeApplyResult:
+            return self.update_manager.apply_runtime_updates(
+                report,
+                is_busy_cb=lambda: any(dict(self._running_map).values()),
+                is_lan_active_cb=self.lan_manager.is_running,
+                progress_cb=_progress,
+            )
+
+        def _done(result: RuntimeApplyResult) -> None:
+            if self._destroyed:
+                return
+            self._update_busy = False
+            self._update_banner.set_sensitive(True)
+            self._refresh_runners()
+            if self._pending_app_update is None:
+                self._update_banner.set_revealed(False)
+            else:
+                self._configure_app_update_banner(self._pending_app_update)
+
+            if result.updated:
+                tag_by_kind = {r.kind: r.latest_asset.tag for r in report.runtimes}
+                items = ", ".join(
+                    f"{_KIND_DISPLAY.get(k, k.upper())} {tag_by_kind.get(k, '')}".strip()
+                    for k in result.updated
+                )
+                if result.easytier_needs_cap_refresh:
+                    self.show_toast(t("update.toast_runtimes_updated_cap", items=items))
+                else:
+                    self.show_toast(t("update.toast_runtimes_updated", items=items))
+            elif result.deferred:
+                items = ", ".join(_KIND_DISPLAY.get(k, k.upper()) for k in result.deferred)
+                self.show_toast(t("update.toast_runtimes_deferred", items=items))
+            elif result.failed:
+                first_err = next(iter(result.failed.values()))
+                self.show_toast(t("update.toast_apply_failed", error=first_err))
+
+        def _err(exc: Exception) -> None:
+            if self._destroyed:
+                return
+            self._update_busy = False
+            self._update_banner.set_sensitive(True)
+            self.show_toast(t("update.toast_apply_failed", error=str(exc)))
+
+        run_in_thread(_work, on_done=_done, on_error=_err)
+
+    def _restart_application(self) -> None:
+        if self._save_debounce_id:
+            self._cancel_pending_save()
+            self._save_current_game()
+
+        try:
+            self.cleanup_lan(raise_on_error=True, stop_if_running=True)
+        except Exception as exc:  # noqa: BLE001
+            self.show_toast(t("update.toast_restart_lan_blocked", error=str(exc)))
+            return
+
+        self._cancel_timers()
+        exe, argv = build_restart_argv(self.paths)
+        try:
+            os.execv(exe, argv)
+        except OSError as exc:
+            self._poll_source_id = GLib.timeout_add_seconds(2, self._on_poll_timeout)
+            self.show_toast(t("update.toast_restart_failed", error=str(exc)))
+
     def _reload_library(self, select_id: str | None = None) -> None:
         self._config = load_config(self.paths)
         target_id = select_id or self._selected_game_id
@@ -814,6 +1296,8 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _fetch_prefix_size_async(self, game_id: str, prefix_path: Path) -> None:
         def _done(sz: int) -> None:
+            if self._destroyed:
+                return
             if self._selected_game_id == game_id:
                 self._prefix_size_badge.set_text(format_bytes(sz))
 
@@ -867,6 +1351,8 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _flush_debounced_save(self) -> bool:
         self._save_debounce_id = 0
+        if self._destroyed:
+            return False
         self._save_current_game()
         return False
 
@@ -925,6 +1411,9 @@ class MainWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------------
 
     def _on_poll_timeout(self) -> bool:
+        if self._destroyed:
+            self._poll_source_id = 0
+            return False
         if self._poll_in_flight:
             return True
         games_snapshot = [
@@ -944,6 +1433,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         def _done(results: dict[str, bool]) -> None:
             self._poll_in_flight = False
+            if self._destroyed:
+                return
             self._running_map = results
             for gid, is_run in results.items():
                 row = self._sidebar_rows.get(gid)
@@ -1007,6 +1498,8 @@ class MainWindow(Adw.ApplicationWindow):
             runner.launch_async(spec)
 
         def _done(_res: object) -> None:
+            if self._destroyed:
+                return
             self._play_stop_btn.set_sensitive(True)
             self._running_map[game.id] = True
             if self._selected_game_id == game.id:
@@ -1017,6 +1510,8 @@ class MainWindow(Adw.ApplicationWindow):
             self.show_toast(t("toast.launched", name=game.name))
 
         def _err(exc: Exception) -> None:
+            if self._destroyed:
+                return
             self._play_stop_btn.set_sensitive(True)
             if self._selected_game_id == game.id:
                 self._apply_running_ui(False)
@@ -1039,6 +1534,8 @@ class MainWindow(Adw.ApplicationWindow):
             )
 
         def _done(stopped: bool) -> None:
+            if self._destroyed:
+                return
             self._play_stop_btn.set_sensitive(True)
             self._running_map[game.id] = not stopped
             if self._selected_game_id == game.id:
@@ -1051,6 +1548,8 @@ class MainWindow(Adw.ApplicationWindow):
             )
 
         def _err(exc: Exception) -> None:
+            if self._destroyed:
+                return
             self._play_stop_btn.set_sensitive(True)
             self.show_toast(t("toast.stop_failed", name=f"{game.name}: {exc}"))
 
@@ -1160,11 +1659,15 @@ class MainWindow(Adw.ApplicationWindow):
             return cloned
 
         def _done(cloned: GameEntry) -> None:
+            if self._destroyed:
+                return
             self._clone_btn.set_sensitive(True)
             self._reload_library(select_id=cloned.id)
             self.show_toast(t("toast.cloned", name=cloned.name))
 
         def _err(exc: Exception) -> None:
+            if self._destroyed:
+                return
             self._clone_btn.set_sensitive(True)
             self.show_toast(t("toast.clone_failed", error=str(exc)))
 
@@ -1257,18 +1760,55 @@ class MainWindow(Adw.ApplicationWindow):
         dlg.present(self)
         return dlg
 
-    def open_runtime_dialog(self) -> RuntimeDialog:
-        def _on_changed() -> None:
-            self._refresh_runner_banner()
-            self._populate_runner_combo()
-            if self._selected_game_id:
-                game = self._config.games.get(self._selected_game_id)
-                if game is not None:
-                    self._loading_game = True
-                    select_combo_key(self._runner_combo, self._runner_keys, game.runner)
-                    self._loading_game = False
+    def open_lan_dialog(self) -> LanDialog:
+        def _get_room() -> LanRoomConfig | None:
+            return self._active_lan_room
 
-        dlg = RuntimeDialog(self.paths, on_changed=_on_changed)
+        def _set_room(cfg: LanRoomConfig | None) -> None:
+            self._active_lan_room = cfg
+            self._lan_started_by_app = cfg is not None
+
+        dlg = LanDialog(
+            self.paths,
+            self.runtime_manager,
+            self.lan_manager,
+            room_store=self.lan_room_store,
+            active_room_getter=_get_room,
+            active_room_setter=_set_room,
+            on_status_changed=self._apply_lan_ui,
+            on_open_runtimes=self.open_runtime_dialog,
+        )
+        dlg.present(self)
+        return dlg
+
+    def _apply_lan_ui(self, connected: bool) -> None:
+        if self._destroyed:
+            return
+        self._lan_connected = connected
+        if connected:
+            self._lan_btn.add_css_class("suggested-action")
+            self._lan_btn.set_tooltip_text(t("menu.lan_active_tooltip"))
+        else:
+            self._lan_btn.remove_css_class("suggested-action")
+            self._lan_btn.set_tooltip_text(t("menu.lan_tooltip"))
+
+    def _refresh_lan_status_async(self) -> None:
+        def _work() -> LanStatus:
+            return self.lan_manager.get_status()
+
+        def _done(status: LanStatus) -> None:
+            if self._destroyed:
+                return
+            self._apply_lan_ui(status.running)
+
+        run_in_thread(_work, on_done=_done)
+
+    def open_runtime_dialog(self) -> RuntimeDialog:
+        dlg = RuntimeDialog(
+            self.paths,
+            on_changed=self._refresh_runners,
+            is_lan_active_cb=self.lan_manager.is_running,
+        )
         dlg.present(self)
         return dlg
 
@@ -1276,7 +1816,11 @@ class MainWindow(Adw.ApplicationWindow):
         def _on_lang_changed(_lang: str) -> None:
             self.show_toast(t("toast.language_changed"))
 
-        dlg = PreferencesDialog(self.paths, on_language_changed=_on_lang_changed)
+        dlg = PreferencesDialog(
+            self.paths,
+            on_language_changed=_on_lang_changed,
+            on_check_updates=lambda: self.check_for_updates(force=True),
+        )
         dlg.present(self)
         return dlg
 
@@ -1299,10 +1843,47 @@ class MainWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------------
 
     def show_toast(self, message: str) -> None:
+        if self._destroyed:
+            return
         self._toast_overlay.add_toast(Adw.Toast(title=esc(message)))
 
-    def _on_destroy(self, _widget: Gtk.Widget) -> None:
+    def cleanup_lan(
+        self,
+        *,
+        raise_on_error: bool = False,
+        stop_if_running: bool = False,
+    ) -> None:
+        should_stop = (
+            self._lan_started_by_app
+            or self.lan_manager._proc is not None
+            or (stop_if_running and self.lan_manager.is_running())
+        )
+        if not should_stop:
+            return
+        if raise_on_error:
+            self.lan_manager.stop()
+            self._lan_started_by_app = False
+            self._active_lan_room = None
+            return
+        self._lan_started_by_app = False
+        self._active_lan_room = None
+        with contextlib.suppress(Exception):
+            self.lan_manager.stop()
+
+    def _cancel_timers(self) -> None:
         self._cancel_pending_save()
         if self._poll_source_id:
             GLib.source_remove(self._poll_source_id)
             self._poll_source_id = 0
+        if self._update_check_timer_id:
+            GLib.source_remove(self._update_check_timer_id)
+            self._update_check_timer_id = 0
+
+    def _on_close_request(self, _window: Gtk.Window) -> bool:
+        self._on_destroy(self)
+        return False
+
+    def _on_destroy(self, _widget: Gtk.Widget) -> None:
+        self._destroyed = True
+        self._cancel_timers()
+        self.cleanup_lan()

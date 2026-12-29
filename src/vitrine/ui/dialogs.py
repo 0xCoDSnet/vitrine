@@ -11,6 +11,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk, Pango
 
+from vitrine import __version__
 from vitrine.core.config import (
     WINDOW_MODES,
     GameEntry,
@@ -26,6 +27,7 @@ from vitrine.core.prefix import (
     prefix_disk_usage,
     resolve_managed_prefix,
 )
+from vitrine.core.updater import detect_install_mode
 from vitrine.i18n import set_language, t
 from vitrine.installer.pe_icon import extract_icon_from_pe
 from vitrine.runners.base import RunnerRegistry
@@ -503,10 +505,12 @@ class PreferencesDialog(Adw.PreferencesDialog):
         paths: AppPaths,
         *,
         on_language_changed: Callable[[str], None] | None = None,
+        on_check_updates: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(title=t("prefs.title"))
         self.paths = paths
         self._on_language_changed = on_language_changed
+        self._on_check_updates = on_check_updates
         self._loading = True
 
         cfg = load_config(paths)
@@ -545,6 +549,45 @@ class PreferencesDialog(Adw.PreferencesDialog):
         general.add(self._vd_switch)
 
         page.add(general)
+
+        # Updates group
+        updates_group = Adw.PreferencesGroup(title=esc(t("prefs.updates_group")))
+
+        self._auto_check_switch = Adw.SwitchRow(
+            title=t("prefs.auto_check_updates"),
+            subtitle=t("prefs.auto_check_updates_sub"),
+            use_markup=False,
+        )
+        self._auto_check_switch.set_active(cfg.settings.auto_check_updates)
+        self._auto_check_switch.connect("notify::active", self._on_auto_check_toggled)
+        updates_group.add(self._auto_check_switch)
+
+        self._auto_rt_switch = Adw.SwitchRow(
+            title=t("prefs.auto_update_runtimes"),
+            subtitle=t("prefs.auto_update_runtimes_sub"),
+            use_markup=False,
+        )
+        self._auto_rt_switch.set_active(cfg.settings.auto_update_runtimes)
+        self._auto_rt_switch.connect("notify::active", self._on_auto_rt_toggled)
+        updates_group.add(self._auto_rt_switch)
+
+        install_mode = detect_install_mode()
+        mode_lbl = t(f"prefs.install_mode.{install_mode}")
+        self._version_row = Adw.ActionRow(
+            title=t("prefs.version_row"),
+            subtitle=t("prefs.version_sub", version=__version__, mode=mode_lbl),
+            use_markup=False,
+        )
+        self._check_updates_btn = Gtk.Button(
+            label=t("prefs.check_now_btn"),
+            valign=Gtk.Align.CENTER,
+        )
+        self._check_updates_btn.set_sensitive(on_check_updates is not None)
+        self._check_updates_btn.connect("clicked", self._on_check_now_clicked)
+        self._version_row.add_suffix(self._check_updates_btn)
+        updates_group.add(self._version_row)
+
+        page.add(updates_group)
 
         # Directories group
         dirs_group = Adw.PreferencesGroup(title=esc(t("prefs.dirs_group")))
@@ -604,3 +647,27 @@ class PreferencesDialog(Adw.PreferencesDialog):
             self.paths,
             lambda c: setattr(c.settings, "installer_virtual_desktop", val),
         )
+
+    def _on_auto_check_toggled(self, _sw: Adw.SwitchRow, _pspec: object) -> None:
+        if self._loading:
+            return
+        val = self._auto_check_switch.get_active()
+        update_config(
+            self.paths,
+            lambda c: setattr(c.settings, "auto_check_updates", val),
+        )
+
+    def _on_auto_rt_toggled(self, _sw: Adw.SwitchRow, _pspec: object) -> None:
+        if self._loading:
+            return
+        val = self._auto_rt_switch.get_active()
+        update_config(
+            self.paths,
+            lambda c: setattr(c.settings, "auto_update_runtimes", val),
+        )
+
+    def _on_check_now_clicked(self, _btn: Gtk.Button) -> None:
+        if self._on_check_updates is not None:
+            cb = self._on_check_updates
+            self.close()
+            cb()

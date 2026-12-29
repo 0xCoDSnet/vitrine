@@ -17,6 +17,12 @@ from vitrine.installer.wizard import InstallCandidate
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 
 
+@pytest.fixture(autouse=True)
+def _disable_auto_update_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent startup auto-update timer from making network calls during UI tests."""
+    monkeypatch.setenv("VITRINE_NO_AUTO_UPDATE", "1")
+
+
 # ---------------------------------------------------------------------------
 # 1. i18n Tests (always run, no display server needed)
 # ---------------------------------------------------------------------------
@@ -39,6 +45,58 @@ def test_i18n_en_ru_key_and_placeholder_parity() -> None:
         en_ph = set(_PLACEHOLDER_RE.findall(en_val))
         ru_ph = set(_PLACEHOLDER_RE.findall(ru_val))
         assert en_ph == ru_ph, f"Placeholder mismatch for {key}: EN={en_ph} vs RU={ru_ph}"
+
+    # Verify EasyTier / Virtual LAN localization keys are present in both locales
+    assert "menu.lan" in en_keys
+    assert any(k.startswith("lan.") for k in en_keys)
+    assert any(k.startswith("runtimes.easytier_") for k in en_keys)
+    for required_key in (
+        "runtimes.easytier_group",
+        "runtimes.easytier_desc",
+        "runtimes.easytier_priv_cap",
+        "runtimes.easytier_priv_pkexec",
+        "runtimes.easytier_priv_none",
+        "lan.title",
+        "lan.mode.auto",
+        "lan.mode.friend_host",
+        "lan.mode.custom_relay",
+        "lan.mode.community_relay",
+        "lan.advanced_title",
+        "lan.rooms_group",
+        "lan.priv_grant_btn",
+        "lan.cgnat_warning",
+        "lan.copy_invite_btn",
+        "lan.export_toml_btn",
+        "lan.disconnect_btn",
+        "lan.disconnect_failed",
+        "banner.setup_auto_btn",
+        "menu.check_updates",
+        "update.banner_available",
+        "update.btn_update_now",
+        "update.btn_restart",
+        "prefs.updates_group",
+        "prefs.auto_check_updates",
+        "prefs.auto_update_runtimes",
+        "runtimes.check_updates_btn",
+        "runtimes.easytier_grant_btn",
+    ):
+        assert required_key in en_keys and required_key in ru_keys
+
+
+def test_ui_lan_modules_structure() -> None:
+    """Verify lan_dialog and runtime_dialog source/structure without requiring a display."""
+    import ast
+
+    lan_src = Path(__file__).resolve().parents[1] / "src" / "vitrine" / "ui" / "lan_dialog.py"
+    rt_src = Path(__file__).resolve().parents[1] / "src" / "vitrine" / "ui" / "runtime_dialog.py"
+
+    lan_tree = ast.parse(lan_src.read_text(encoding="utf-8"))
+    lan_classes = {node.name for node in ast.walk(lan_tree) if isinstance(node, ast.ClassDef)}
+    assert "LanDialog" in lan_classes
+
+    rt_text = rt_src.read_text(encoding="utf-8")
+    assert '"easytier"' in rt_text
+    assert "detect_privilege_method" in rt_text
 
 
 def test_i18n_language_switching_and_auto_detection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -415,6 +473,268 @@ def test_installer_dialog_closed_sets_cancel_event(tmp_path: Path) -> None:
     assert dlg._cancel_event.is_set()
 
 
+def _create_fake_easytier(paths: AppPaths, tag: str = "v2.4.5") -> Path:
+    et_dir = paths.runtimes_dir / "easytier" / tag
+    et_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("easytier-core", "easytier-cli"):
+        script = et_dir / name
+        script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+    cur = paths.runtimes_dir / "easytier" / "current"
+    if cur.is_symlink() or cur.exists():
+        cur.unlink()
+    os.symlink(tag, cur)
+    return et_dir
+
+
+@requires_gtk
+def test_lan_dialog_states_and_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from vitrine.core.lan import (
+        LanManager,
+        LanRoomConfig,
+        LanStatus,
+        PeerInfo,
+        ReachabilityReport,
+        generate_room_config,
+    )
+    from vitrine.runners.manager import RuntimeManager
+    from vitrine.ui.app import VitrineApp
+    from vitrine.ui.lan_dialog import LanDialog
+    from vitrine.ui.main_window import MainWindow
+    from vitrine.ui.runtime_dialog import RuntimeDialog
+
+    set_language("en")
+    paths = _make_paths(tmp_path)
+    rt_mgr = RuntimeManager(paths)
+    lan_mgr = LanManager(paths, rt_mgr)
+
+    # Stub probe_reachability for fast deterministic UI test (simulate CGNAT)
+    cgnat_report = ReachabilityReport(
+        has_ipv6=False,
+        ipv6_addr=None,
+        public_ipv4="203.0.113.5",
+        mapped_port=11010,
+        nat_type="nat",
+        upnp_available=False,
+        can_friend_host=False,
+        recommended_mode="community_relay",
+        warnings=["Behind NAT/CGNAT"],
+    )
+    monkeypatch.setattr(
+        "vitrine.ui.lan_dialog.probe_reachability",
+        lambda **_kw: cgnat_report,
+    )
+
+    # 1. EasyTier missing -> NO blocking install screen; setup page active with hint
+    dlg_missing = LanDialog(paths, rt_mgr, lan_mgr)
+    _drain_main_loop()
+    assert dlg_missing._main_stack.get_visible_child_name() == "setup"
+    assert dlg_missing._engine_hint_card.get_visible() is True
+    assert dlg_missing._create_btn.get_sensitive() is True
+    assert dlg_missing._join_btn.get_sensitive() is True
+    dlg_missing.emit("closed")
+    assert dlg_missing._closed is True
+
+    # 2. EasyTier installed -> RuntimeDialog includes easytier + privilege row
+    _create_fake_easytier(paths, "v2.4.5")
+    rt_dlg = RuntimeDialog(paths)
+    _drain_main_loop()
+    assert "easytier" in rt_dlg._group_rows
+    assert len(rt_dlg._group_rows["easytier"]) == 2  # version row + privilege status row
+
+    # 3. EasyTier installed, no active session -> setup page with default "auto" + collapsed advanced
+    dlg_setup = LanDialog(paths, rt_mgr, lan_mgr)
+    deadline = time.monotonic() + 2.0
+    while dlg_setup._reachability is None and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+
+    assert dlg_setup._main_stack.get_visible_child_name() == "setup"
+    assert dlg_setup._engine_hint_card.get_visible() is False
+    assert dlg_setup._selected_mode() == "auto"
+    assert dlg_setup._advanced_expander.get_expanded() is False
+    assert dlg_setup._cgnat_card.get_visible() is False
+    assert dlg_setup._relay_entry.get_visible() is False
+
+    # Expand Advanced Settings -> select friend_host (1) -> CGNAT warning visible
+    dlg_setup._advanced_expander.set_expanded(True)
+    dlg_setup._mode_combo.set_selected(1)
+    _drain_main_loop()
+    assert dlg_setup._selected_mode() == "friend_host"
+    assert dlg_setup._cgnat_card.get_visible() is True
+    assert dlg_setup._relay_entry.get_visible() is True
+
+    # Switch to custom_relay (2) -> CGNAT warning hides, relay entry visible
+    dlg_setup._mode_combo.set_selected(2)
+    _drain_main_loop()
+    assert dlg_setup._selected_mode() == "custom_relay"
+    assert dlg_setup._cgnat_card.get_visible() is False
+    assert dlg_setup._relay_entry.get_visible() is True
+
+    # Switch to community_relay (3) -> relay entry hidden
+    dlg_setup._mode_combo.set_selected(3)
+    _drain_main_loop()
+    assert dlg_setup._selected_mode() == "community_relay"
+    assert dlg_setup._relay_entry.get_visible() is False
+    dlg_setup.emit("closed")
+
+    # 4. Active session view + peer rendering + close hygiene (does not stop LAN)
+    stop_called = False
+
+    def _fake_stop(*_a: Any, **_kw: Any) -> bool:
+        nonlocal stop_called
+        stop_called = True
+        return True
+
+    cfg: LanRoomConfig = generate_room_config(mode="friend_host", room_name="Co-op Night")
+    active_status = LanStatus(
+        running=True,
+        pid=99999,
+        local_ip=cfg.host_ip,
+        network_name=cfg.network_name,
+        room_name=cfg.room_name,
+        mode=cfg.mode,
+        cidr=cfg.cidr,
+        peers=[
+            PeerInfo(
+                ipv4=cfg.host_ip,
+                hostname="host-pc",
+                cost="Local",
+                is_local=True,
+                is_p2p=False,
+                lat_ms=0.0,
+                loss_rate="0%",
+                tunnel_proto="",
+                nat_type="",
+                version="2.4.5",
+            ),
+            PeerInfo(
+                ipv4="100.120.1.2",
+                hostname="friend-win",
+                cost="p2p",
+                is_local=False,
+                is_p2p=True,
+                lat_ms=14.2,
+                loss_rate="0%",
+                tunnel_proto="udp",
+                nat_type="FullCone",
+                version="2.4.5",
+            ),
+        ],
+    )
+    monkeypatch.setattr(lan_mgr, "get_status", lambda **_kw: active_status)
+    monkeypatch.setattr(lan_mgr, "stop", _fake_stop)
+
+    room_holder: list[LanRoomConfig | None] = [cfg]
+    dlg_active = LanDialog(
+        paths,
+        rt_mgr,
+        lan_mgr,
+        active_room_getter=lambda: room_holder[0],
+        active_room_setter=lambda c: room_holder.__setitem__(0, c),
+    )
+    deadline = time.monotonic() + 2.0
+    while len(dlg_active._peer_rows) < 2 and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+
+    assert dlg_active._main_stack.get_visible_child_name() == "active"
+    assert dlg_active._session_ip_row.get_subtitle() == cfg.host_ip
+    assert len(dlg_active._peer_rows) == 2
+    assert dlg_active._poll_source_id != 0
+
+    # Copy invite works without error
+    dlg_active._on_copy_invite(dlg_active._copy_invite_btn)
+    _drain_main_loop()
+
+    # Closing dialog removes timer, marks closed, and MUST NOT stop LAN
+    dlg_active.emit("closed")
+    assert dlg_active._closed is True
+    assert dlg_active._poll_source_id == 0
+    assert stop_called is False
+
+    # Disconnect PermissionError keeps active UI state and reloads status (fail-closed)
+    toasts: list[str] = []
+    monkeypatch.setattr(
+        lan_mgr,
+        "stop",
+        lambda **_kw: (_ for _ in ()).throw(PermissionError("Cannot stop elevated EasyTier process")),
+    )
+    dlg_err = LanDialog(
+        paths,
+        rt_mgr,
+        lan_mgr,
+        active_room_getter=lambda: room_holder[0],
+        active_room_setter=lambda c: room_holder.__setitem__(0, c),
+    )
+    monkeypatch.setattr(dlg_err, "_show_toast", toasts.append)
+    _drain_main_loop()
+    assert dlg_err._main_stack.get_visible_child_name() == "active"
+    dlg_err._on_disconnect_clicked(dlg_err._disconnect_btn)
+    deadline = time.monotonic() + 2.0
+    while not toasts and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert toasts and "Cannot stop elevated EasyTier process" in toasts[0]
+    assert room_holder[0] is cfg
+    assert dlg_err._main_stack.get_visible_child_name() == "active"
+    dlg_err.emit("closed")
+
+    # Disconnect stops LAN, clears room state, notifies status callback, returns to setup
+    monkeypatch.setattr(lan_mgr, "stop", _fake_stop)
+    status_events: list[bool] = []
+    dlg_active2 = LanDialog(
+        paths,
+        rt_mgr,
+        lan_mgr,
+        active_room_getter=lambda: room_holder[0],
+        active_room_setter=lambda c: room_holder.__setitem__(0, c),
+        on_status_changed=status_events.append,
+    )
+    _drain_main_loop()
+    assert dlg_active2._main_stack.get_visible_child_name() == "active"
+    dlg_active2._on_disconnect_clicked(dlg_active2._disconnect_btn)
+    deadline = time.monotonic() + 2.0
+    while not status_events and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert stop_called is True
+    assert room_holder[0] is None
+    assert status_events == [False]
+    assert dlg_active2._main_stack.get_visible_child_name() == "setup"
+    dlg_active2.emit("closed")
+
+    # 5. MainWindow has lan_manager, LAN button, shutdown stops app-started LAN, open_dialog="lan"
+    from gi.repository import GLib  # type: ignore[import-not-found]
+
+    win_stop_calls: list[bool] = []
+    app = VitrineApp(paths, open_dialog="lan")
+
+    def _on_app_activate(a: VitrineApp) -> None:
+        assert a.window is not None
+        monkeypatch.setattr(
+            a.window.lan_manager,
+            "stop",
+            lambda **_kw: (win_stop_calls.append(True), True)[1],
+        )
+        a.window._lan_started_by_app = True
+
+    app.connect_after("activate", _on_app_activate)
+    GLib.timeout_add(150, lambda: (app.quit(), False)[1])
+
+    rc = app.run([])
+    assert rc == 0
+    assert app.window is not None
+    assert isinstance(app.window, MainWindow)
+    assert app.window._lan_btn is not None
+    assert win_stop_calls == [True]
+
+
 @requires_gtk
 def test_app_id_valid_and_no_markup_warnings_en_ru(tmp_path: Path) -> None:
     from gi.repository import Gio  # type: ignore[import-not-found]
@@ -458,8 +778,11 @@ def test_app_id_valid_and_no_markup_warnings_en_ru(tmp_path: Path) -> None:
             _drain_main_loop()
             assert win._hero_title.get_text() == "Dungeons & Dragons"
 
+            from vitrine.ui.lan_dialog import LanDialog
+
             inst = InstallerDialog(paths, installer_file=exe)
             rt = RuntimeDialog(paths)
+            lan = LanDialog(paths, win.runtime_manager, win.lan_manager)
             add_dlg = AddGameDialog(paths)
             add_dlg.set_exe_path(exe)
             del_dlg = DeleteGameDialog(paths, entry)
@@ -467,9 +790,719 @@ def test_app_id_valid_and_no_markup_warnings_en_ru(tmp_path: Path) -> None:
             log_dlg = LogViewerDialog(paths, entry.prefix)
             _drain_main_loop()
 
-            assert inst is not None and rt is not None
+            assert inst is not None and rt is not None and lan is not None
             assert del_dlg is not None and prefs_dlg is not None and log_dlg is not None
+            lan.emit("closed")
             win.destroy()
             _drain_main_loop()
     finally:
         set_language("en")
+
+
+@requires_gtk
+def test_main_window_update_banner_restart_and_auto_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from vitrine.core.updater import (
+        AppUpdateInfo,
+        RuntimeApplyResult,
+        RuntimeUpdateInfo,
+        UpdateReport,
+    )
+    from vitrine.runners.manager import ReleaseAsset
+    from vitrine.ui.app import VitrineApp
+    from vitrine.ui.main_window import MainWindow
+
+    set_language("en")
+    paths = _make_paths(tmp_path)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    app = VitrineApp(paths)
+    win = MainWindow(app, paths)
+    toasts: list[str] = []
+    monkeypatch.setattr(win, "show_toast", toasts.append)
+    _drain_main_loop()
+
+    # 1. 1-click auto-setup on _runner_banner
+    assert win._runner_banner.get_revealed() is True
+    assert win._runner_banner.get_button_label() == t("banner.setup_auto_btn")
+
+    def _fake_auto_setup(*, progress_cb: Any = None, **_kw: Any) -> list[ReleaseAsset]:
+        if progress_cb is not None:
+            progress_cb(1, 2, "wine", 50, 100)
+            progress_cb(2, 2, "dxvk", 100, 100)
+        _create_fake_managed_wine(paths, "wine-10.5-staging")
+        return [
+            ReleaseAsset(
+                kind="wine",
+                tag="wine-10.5-staging",
+                name="wine.tar.xz",
+                download_url="https://github.com/Kron4ek/Wine-Builds/releases/download/wine-10.5/wine.tar.xz",
+                size=100,
+            ),
+            ReleaseAsset(
+                kind="dxvk",
+                tag="v2.6",
+                name="dxvk-2.6.tar.gz",
+                download_url="https://github.com/doitsujin/dxvk/releases/download/v2.6/dxvk-2.6.tar.gz",
+                size=100,
+            ),
+        ]
+
+    monkeypatch.setattr(win.update_manager, "auto_setup_gaming_runtimes", _fake_auto_setup)
+    win._on_auto_setup_clicked(win._runner_banner)
+
+    deadline = time.monotonic() + 2.0
+    while win._auto_setup_busy and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    _drain_main_loop()
+
+    assert win._runner_banner.get_revealed() is False
+    assert any("Wine wine-10.5-staging" in msg for msg in toasts)
+
+    # 2. Startup/manual update check: user_install app update + background runtime auto-update
+    toasts.clear()
+    et_asset = ReleaseAsset(
+        kind="easytier",
+        tag="v2.5.0",
+        name="easytier-linux-x86_64-v2.5.0.zip",
+        download_url="https://github.com/EasyTier/EasyTier/releases/download/v2.5.0/easytier-linux-x86_64-v2.5.0.zip",
+        size=1024,
+        sha256="a" * 64,
+    )
+    app_info = AppUpdateInfo(
+        current_version="0.1.0",
+        latest_version="0.2.0",
+        tag="v0.2.0",
+        download_url="https://github.com/0xCoDSnet/vitrine/releases/download/v0.2.0/vitrine-0.2.0-linux-portable.tar.gz",
+        asset_name="vitrine-0.2.0-linux-portable.tar.gz",
+        size=1024,
+        sha256="b" * 64,
+        sha256sums_url=None,
+        release_url="https://github.com/0xCoDSnet/vitrine/releases/tag/v0.2.0",
+        release_notes="",
+        install_mode="user_install",
+    )
+    report = UpdateReport(
+        app=app_info,
+        runtimes=[
+            RuntimeUpdateInfo(
+                kind="easytier",
+                installed_tag="v2.4.5",
+                latest_asset=et_asset,
+                is_update=True,
+            )
+        ],
+        install_mode="user_install",
+        checked_at=time.time(),
+        from_cache=False,
+    )
+    monkeypatch.setattr(win.update_manager, "check_updates", lambda **_kw: report)
+    monkeypatch.setattr(
+        win.update_manager,
+        "apply_runtime_updates",
+        lambda _rep, **_kw: RuntimeApplyResult(
+            updated=["easytier"],
+            deferred=[],
+            failed={},
+            easytier_needs_cap_refresh=True,
+        ),
+    )
+
+    win._on_startup_update_check()
+    deadline = time.monotonic() + 2.0
+    while (win._update_busy or not win._update_banner.get_revealed()) and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+
+    assert win._update_banner.get_revealed() is True
+    assert "0.2.0" in win._update_banner.get_title()
+    assert win._update_banner.get_button_label() == t("update.btn_update_now")
+    assert any("EasyTier v2.5.0" in msg for msg in toasts)
+
+    # 3. Clicking "Update Now" applies update and flips banner button to "Restart Vitrine"
+    def _fake_apply_app(info: AppUpdateInfo, *, progress_cb: Any = None, **_kw: Any) -> Path:
+        if progress_cb is not None:
+            progress_cb(512, 1024)
+            progress_cb(1024, 1024)
+        return tmp_path / "app" / "vitrine"
+
+    monkeypatch.setattr(win.update_manager, "apply_app_update", _fake_apply_app)
+    win._on_update_banner_clicked(win._update_banner)
+    deadline = time.monotonic() + 2.0
+    while (win._update_busy or not win._update_ready_restart) and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+
+    assert win._update_ready_restart is True
+    assert win._update_banner.get_button_label() == t("update.btn_restart")
+
+    # 4. Restart MUST abort fail-closed if elevated LAN stop() raises PermissionError
+    execv_calls: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr("os.execv", lambda exe, argv: execv_calls.append((exe, list(argv))))
+    monkeypatch.setattr(win.lan_manager, "is_running", lambda **_kw: True)
+    monkeypatch.setattr(
+        win.lan_manager,
+        "stop",
+        lambda **_kw: (_ for _ in ()).throw(PermissionError("elevated easytier")),
+    )
+    toasts.clear()
+    win._on_update_banner_clicked(win._update_banner)
+    assert execv_calls == []
+    assert any("elevated easytier" in msg for msg in toasts)
+
+    # 5. Restart proceeds cleanly once LAN is not running
+    monkeypatch.setattr(win.lan_manager, "is_running", lambda **_kw: False)
+    win._on_update_banner_clicked(win._update_banner)
+    assert len(execv_calls) == 1
+
+    # Reset simulated post-execv state before testing system_package flow on the same window
+    win._update_ready_restart = False
+
+    # 6. Manual check with system_package shows "Download Package" and downloads on click
+    pkg_info = AppUpdateInfo(
+        current_version="0.1.0",
+        latest_version="0.2.0",
+        tag="v0.2.0",
+        download_url="https://github.com/0xCoDSnet/vitrine/releases/download/v0.2.0/vitrine-0.2.0.rpm",
+        asset_name="vitrine-0.2.0.rpm",
+        size=2048,
+        sha256="e" * 64,
+        sha256sums_url=None,
+        release_url="https://github.com/0xCoDSnet/vitrine/releases/tag/v0.2.0",
+        release_notes="",
+        install_mode="system_package",
+        package_asset_name="vitrine-0.2.0.rpm",
+        package_download_url="https://github.com/0xCoDSnet/vitrine/releases/download/v0.2.0/vitrine-0.2.0.rpm",
+        package_sha256="e" * 64,
+        package_install_cmd="sudo dnf install",
+    )
+    pkg_report = UpdateReport(
+        app=pkg_info,
+        runtimes=[],
+        install_mode="system_package",
+        checked_at=time.time(),
+        from_cache=False,
+    )
+    monkeypatch.setattr(win.update_manager, "check_updates", lambda **_kw: pkg_report)
+    pkg_dl_calls: list[str] = []
+    monkeypatch.setattr(
+        win.update_manager,
+        "download_system_package",
+        lambda info, **_kw: (
+            pkg_dl_calls.append(info.tag),
+            (tmp_path / "vitrine-0.2.0.rpm", "sudo dnf install /tmp/vitrine-0.2.0.rpm"),
+        )[1],
+    )
+    toasts.clear()
+    win.check_for_updates(force=True)
+    deadline = time.monotonic() + 2.0
+    while win._update_busy and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert win._update_banner.get_button_label() == t("update.btn_download_pkg")
+
+    win._on_update_banner_clicked(win._update_banner)
+    deadline = time.monotonic() + 2.0
+    while (win._update_busy or not pkg_dl_calls) and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert pkg_dl_calls == ["v0.2.0"]
+    assert any("sudo dnf install" in msg for msg in toasts)
+
+    # 7. When auto_update_runtimes=False and only runtime updates exist, banner offers 1-click runtime update
+    update_config(paths, lambda c: setattr(c.settings, "auto_update_runtimes", False))
+    rt_only_report = UpdateReport(
+        app=None,
+        runtimes=[
+            RuntimeUpdateInfo(
+                kind="easytier",
+                installed_tag="v2.4.5",
+                latest_asset=et_asset,
+                is_update=True,
+            )
+        ],
+        install_mode="dev_checkout",
+        checked_at=time.time(),
+        from_cache=False,
+    )
+    monkeypatch.setattr(win.update_manager, "check_updates", lambda **_kw: rt_only_report)
+    win.check_for_updates(force=True)
+    deadline = time.monotonic() + 2.0
+    while win._update_busy and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert win._update_banner.get_revealed() is True
+    assert win._update_banner.get_button_label() == t("update.btn_update_runtimes")
+
+    win.destroy()
+    _drain_main_loop()
+
+
+@requires_gtk
+def test_lan_dialog_saved_rooms_auto_install_and_privileges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from vitrine.core.lan import (
+        LanManager,
+        LanRoomConfig,
+        LanRoomStore,
+        LanStatus,
+        ReachabilityReport,
+        SavedLanRoom,
+        generate_room_config,
+    )
+    from vitrine.runners.manager import ReleaseAsset, RuntimeManager
+    from vitrine.ui.lan_dialog import LanDialog
+
+    set_language("en")
+    paths = _make_paths(tmp_path)
+    rt_mgr = RuntimeManager(paths)
+    lan_mgr = LanManager(paths, rt_mgr)
+    store = LanRoomStore(paths)
+
+    direct_report = ReachabilityReport(
+        has_ipv6=True,
+        ipv6_addr="2001:db8::1",
+        public_ipv4="203.0.113.10",
+        mapped_port=11010,
+        nat_type="full_cone",
+        upnp_available=True,
+        can_friend_host=True,
+        recommended_mode="friend_host",
+        warnings=[],
+    )
+    monkeypatch.setattr(
+        "vitrine.ui.lan_dialog.probe_reachability",
+        lambda **_kw: direct_report,
+    )
+
+    # 1. Saved rooms display, active badge, 1-click switch, and delete
+    _create_fake_easytier(paths, "v2.4.5")
+    cfg_a = generate_room_config(mode="friend_host", room_name="Alpha Squad")
+    cfg_b = generate_room_config(mode="community_relay", room_name="Beta Relay")
+    room_a = store.save_room(cfg_a, is_host=True)
+    room_b = store.save_room(cfg_b, is_host=False)
+
+    monkeypatch.setattr("vitrine.ui.lan_dialog.detect_privilege_method", lambda _p: "pkexec")
+    monkeypatch.setattr(
+        lan_mgr,
+        "get_status",
+        lambda **_kw: LanStatus(
+            running=True,
+            pid=4242,
+            local_ip=cfg_a.host_ip,
+            network_name=cfg_a.network_name,
+            room_name=cfg_a.room_name,
+            mode=cfg_a.mode,
+            cidr=cfg_a.cidr,
+        ),
+    )
+
+    switched_ids: list[str] = []
+
+    def _fake_switch(saved: SavedLanRoom, *, store: LanRoomStore | None = None, **_kw: Any) -> LanStatus:
+        switched_ids.append(saved.id)
+        if store is not None:
+            store.touch_last_used(saved.id)
+        return LanStatus(
+            running=True,
+            pid=4343,
+            local_ip=saved.config.host_ip,
+            network_name=saved.config.network_name,
+            room_name=saved.config.room_name,
+            mode=saved.config.mode,
+            cidr=saved.config.cidr,
+        )
+
+    monkeypatch.setattr(lan_mgr, "switch_room", _fake_switch)
+
+    room_holder: list[LanRoomConfig | None] = [cfg_a]
+    dlg = LanDialog(
+        paths,
+        rt_mgr,
+        lan_mgr,
+        room_store=store,
+        active_room_getter=lambda: room_holder[0],
+        active_room_setter=lambda c: room_holder.__setitem__(0, c),
+    )
+    _drain_main_loop()
+
+    assert dlg._main_stack.get_visible_child_name() == "active"
+    assert len(dlg._active_room_rows) == 2
+    assert dlg._priv_group.get_visible() is True
+
+    # 1-click switch to Room B
+    dlg._on_connect_saved_room(room_b)
+    deadline = time.monotonic() + 2.0
+    while (dlg._busy_action or not switched_ids) and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert switched_ids == [room_b.id]
+    assert room_holder[0] == cfg_b
+
+    # Delete Room A -> 1 saved room left
+    dlg._on_delete_saved_room(room_a)
+    _drain_main_loop()
+    assert len(store.list_rooms()) == 1
+    assert len(dlg._active_room_rows) == 1
+
+    # 1-click CAP_NET_ADMIN grant button hides prompt on success
+    priv_state = {"method": "pkexec"}
+    monkeypatch.setattr(
+        "vitrine.ui.lan_dialog.detect_privilege_method",
+        lambda _p: priv_state["method"],
+    )
+
+    def _fake_grant(_paths: AppPaths, _rt: Any = None, **_kw: Any) -> str:
+        priv_state["method"] = "cap_net_admin"
+        return "cap_net_admin"
+
+    monkeypatch.setattr("vitrine.ui.lan_dialog.grant_cap_net_admin", _fake_grant)
+    dlg._on_grant_cap_clicked(dlg._grant_cap_btn)
+    deadline = time.monotonic() + 2.0
+    while dlg._grant_priv_busy and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert dlg._priv_group.get_visible() is False
+    dlg.emit("closed")
+
+    # 2. Auto-install EasyTier on Create when EasyTier is missing
+    import shutil as _shutil
+
+    _shutil.rmtree(paths.runtimes_dir / "easytier")
+    assert rt_mgr.get_easytier_binaries() is None
+
+    install_calls: list[bool] = []
+    et_asset = ReleaseAsset(
+        kind="easytier",
+        tag="v2.5.0",
+        name="easytier-linux-x86_64-v2.5.0.zip",
+        download_url="https://github.com/EasyTier/EasyTier/releases/download/v2.5.0/easytier-linux-x86_64-v2.5.0.zip",
+        size=1024,
+        sha256="c" * 64,
+    )
+    monkeypatch.setattr(rt_mgr, "fetch_releases", lambda kind, **_kw: [et_asset] if kind == "easytier" else [])
+
+    def _fake_install(asset: ReleaseAsset, *, require_sha256: bool | None = None, **_kw: Any) -> Path:
+        install_calls.append(bool(require_sha256))
+        return _create_fake_easytier(paths, asset.tag)
+
+    monkeypatch.setattr(rt_mgr, "install_release", _fake_install)
+    monkeypatch.setattr(
+        lan_mgr,
+        "get_status",
+        lambda **_kw: LanStatus(running=False),
+    )
+    monkeypatch.setattr(
+        lan_mgr,
+        "start",
+        lambda cfg, **_kw: LanStatus(
+            running=True,
+            pid=5555,
+            local_ip=cfg.host_ip,
+            network_name=cfg.network_name,
+            room_name=cfg.room_name,
+            mode=cfg.mode,
+            cidr=cfg.cidr,
+        ),
+    )
+
+    dlg_auto = LanDialog(paths, rt_mgr, lan_mgr, room_store=store)
+    _drain_main_loop()
+    assert dlg_auto._engine_hint_card.get_visible() is True
+    assert dlg_auto._create_btn.get_sensitive() is True
+
+    dlg_auto._room_name_entry.set_text("Auto Squad")
+    dlg_auto._on_create_clicked(dlg_auto._create_btn)
+    deadline = time.monotonic() + 2.0
+    while (dlg_auto._busy_action or dlg_auto._main_stack.get_visible_child_name() != "active") and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+
+    assert install_calls == [True]
+    assert dlg_auto._main_stack.get_visible_child_name() == "active"
+    assert dlg_auto._engine_hint_card.get_visible() is False
+    assert any(r.name == "Auto Squad" for r in store.list_rooms())
+    dlg_auto.emit("closed")
+
+
+@requires_gtk
+def test_runtime_dialog_updates_grant_and_preferences_updates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from vitrine.core.updater import RuntimeApplyResult, RuntimeUpdateInfo, UpdateReport
+    from vitrine.runners.manager import ReleaseAsset
+    from vitrine.ui.dialogs import PreferencesDialog
+    from vitrine.ui.runtime_dialog import RuntimeDialog
+
+    set_language("en")
+    paths = _make_paths(tmp_path)
+    _create_fake_easytier(paths, "v2.4.5")
+
+    priv_state = {"method": "pkexec"}
+    monkeypatch.setattr(
+        "vitrine.ui.runtime_dialog.detect_privilege_method",
+        lambda _p: priv_state["method"],
+    )
+
+    rt_dlg = RuntimeDialog(paths)
+    _drain_main_loop()
+
+    assert len(rt_dlg._group_rows["easytier"]) == 2
+    assert rt_dlg._easytier_grant_btn is not None
+    assert rt_dlg._check_updates_btn.get_label() == t("runtimes.check_updates_btn")
+
+    # Test 1-click grant button in RuntimeDialog
+    def _fake_grant(_paths: AppPaths, _mgr: Any = None, **_kw: Any) -> str:
+        priv_state["method"] = "cap_net_admin"
+        return "cap_net_admin"
+
+    monkeypatch.setattr("vitrine.ui.runtime_dialog.grant_cap_net_admin", _fake_grant)
+    rt_dlg._on_grant_easytier_priv("sudo setcap ...")
+    deadline = time.monotonic() + 2.0
+    while rt_dlg._grant_priv_busy and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert rt_dlg._easytier_grant_btn is None
+    assert len(rt_dlg._group_rows["easytier"]) == 2
+
+    # Test Check Updates -> Update All flow in RuntimeDialog
+    et_asset = ReleaseAsset(
+        kind="easytier",
+        tag="v2.5.0",
+        name="easytier-linux-x86_64-v2.5.0.zip",
+        download_url="https://github.com/EasyTier/EasyTier/releases/download/v2.5.0/easytier-linux-x86_64-v2.5.0.zip",
+        size=1024,
+        sha256="d" * 64,
+    )
+    rt_report = UpdateReport(
+        app=None,
+        runtimes=[
+            RuntimeUpdateInfo(
+                kind="easytier",
+                installed_tag="v2.4.5",
+                latest_asset=et_asset,
+                is_update=True,
+            )
+        ],
+        install_mode="dev_checkout",
+        checked_at=time.time(),
+        from_cache=False,
+    )
+    monkeypatch.setattr(rt_dlg.update_manager, "check_updates", lambda **_kw: rt_report)
+    applied: list[bool] = []
+    monkeypatch.setattr(
+        rt_dlg.update_manager,
+        "apply_runtime_updates",
+        lambda _rep, **_kw: (
+            applied.append(True),
+            RuntimeApplyResult(updated=["easytier"], deferred=[], failed={}),
+        )[1],
+    )
+
+    rt_dlg._on_check_or_update_all(rt_dlg._check_updates_btn)
+    deadline = time.monotonic() + 2.0
+    while rt_dlg._update_check_busy and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert rt_dlg._check_updates_btn.get_label() == t("runtimes.update_all_btn")
+
+    rt_dlg._on_check_or_update_all(rt_dlg._check_updates_btn)
+    deadline = time.monotonic() + 2.0
+    while rt_dlg._update_check_busy and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert applied == [True]
+    assert rt_dlg._check_updates_btn.get_label() == t("runtimes.check_updates_btn")
+    rt_dlg.emit("closed")
+
+    # Test PreferencesDialog update settings persistence + check button callback
+    check_clicked: list[bool] = []
+    prefs = PreferencesDialog(paths, on_check_updates=lambda: check_clicked.append(True))
+    _drain_main_loop()
+    assert prefs._auto_check_switch.get_active() is True
+    assert prefs._auto_rt_switch.get_active() is True
+
+    prefs._auto_check_switch.set_active(False)
+    prefs._auto_rt_switch.set_active(False)
+    _drain_main_loop()
+    reloaded = load_config(paths)
+    assert reloaded.settings.auto_check_updates is False
+    assert reloaded.settings.auto_update_runtimes is False
+
+    prefs._on_check_now_clicked(prefs._check_updates_btn)
+    assert check_clicked == [True]
+
+
+@requires_gtk
+def test_ui_remediation_restart_banner_lan_save_error_and_runtime_lan_cb(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify: (7) restart banner preserved on re-check, (8) LanDialog enters active view on save_room error, (9) RuntimeDialog forwards is_lan_active_cb."""
+    import time
+
+    from vitrine.core.lan import LanStatus, ReachabilityReport
+    from vitrine.core.updater import (
+        AppUpdateInfo,
+        RuntimeApplyResult,
+        RuntimeUpdateInfo,
+        UpdateReport,
+    )
+    from vitrine.runners.manager import ReleaseAsset
+    from vitrine.ui.app import VitrineApp
+    from vitrine.ui.lan_dialog import LanDialog
+    from vitrine.ui.main_window import MainWindow
+    from vitrine.ui.runtime_dialog import RuntimeDialog
+
+    set_language("en")
+    paths = _make_paths(tmp_path)
+    _create_fake_easytier(paths, "v2.4.5")
+
+    # (7) MainWindow: check_for_updates must not reset "Restart Vitrine" banner
+    app_info = AppUpdateInfo(
+        current_version="0.1.0",
+        latest_version="0.2.0",
+        tag="v0.2.0",
+        download_url="https://github.com/0xCoDSnet/vitrine/releases/download/v0.2.0/vitrine.tar.gz",
+        asset_name="vitrine.tar.gz",
+        size=100,
+        sha256="a" * 64,
+        sha256sums_url=None,
+        release_url="https://github.com/0xCoDSnet/vitrine/releases/tag/v0.2.0",
+        release_notes="",
+        install_mode="user_install",
+    )
+    report = UpdateReport(
+        app=app_info,
+        runtimes=[],
+        install_mode="user_install",
+        checked_at=time.time(),
+        from_cache=False,
+    )
+
+    app = VitrineApp(paths)
+    win = MainWindow(app, paths)
+    _drain_main_loop()
+    win._update_ready_restart = True
+    win._update_banner.set_title(t("update.banner_ready_restart", version="0.2.0"))
+    win._update_banner.set_button_label(t("update.btn_restart"))
+    win._update_banner.set_revealed(True)
+
+    monkeypatch.setattr(win.update_manager, "check_updates", lambda **_kw: report)
+    win.check_for_updates(force=True)
+    deadline = time.monotonic() + 2.0
+    while win._update_busy and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert win._update_ready_restart is True
+    assert win._update_banner.get_button_label() == t("update.btn_restart")
+    assert win._update_banner.get_revealed() is True
+
+    # (9) MainWindow.open_runtime_dialog passes lan_manager.is_running, and RuntimeDialog forwards it
+    captured_cb: list[Any] = []
+    rt_dlg = win.open_runtime_dialog()
+    _drain_main_loop()
+    assert rt_dlg._is_lan_active_cb == win.lan_manager.is_running
+
+    et_asset = ReleaseAsset(
+        kind="easytier",
+        tag="v2.5.0",
+        name="easytier-linux-x86_64-v2.5.0.zip",
+        download_url="https://github.com/EasyTier/EasyTier/releases/download/v2.5.0/easytier-linux-x86_64-v2.5.0.zip",
+        size=1024,
+        sha256="d" * 64,
+    )
+    rt_report = UpdateReport(
+        app=None,
+        runtimes=[
+            RuntimeUpdateInfo(
+                kind="easytier",
+                installed_tag="v2.4.5",
+                latest_asset=et_asset,
+                is_update=True,
+            )
+        ],
+        install_mode="dev_checkout",
+        checked_at=time.time(),
+        from_cache=False,
+    )
+
+    def _fake_apply(rep: Any, **kw: Any) -> RuntimeApplyResult:
+        captured_cb.append(kw.get("is_lan_active_cb"))
+        return RuntimeApplyResult(updated=[], deferred=["easytier"], failed={})
+
+    monkeypatch.setattr(rt_dlg.update_manager, "apply_runtime_updates", _fake_apply)
+    rt_dlg._apply_all_runtime_updates(rt_report)
+    deadline = time.monotonic() + 2.0
+    while rt_dlg._update_check_busy and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert captured_cb == [win.lan_manager.is_running]
+    rt_dlg.emit("closed")
+
+    # Standalone RuntimeDialog defaults to LanManager(paths).is_running
+    standalone_dlg = RuntimeDialog(paths)
+    assert callable(standalone_dlg._is_lan_active_cb)
+    standalone_dlg.emit("closed")
+    win.destroy()
+    _drain_main_loop()
+
+    # (8) LanDialog: save_room() raising OSError after start() still enters active view
+    from vitrine.core.lan import LanManager
+    from vitrine.runners.manager import RuntimeManager
+
+    def _fake_probe(**_kw: Any) -> ReachabilityReport:
+        return ReachabilityReport(
+            has_ipv6=False,
+            ipv6_addr=None,
+            public_ipv4=None,
+            mapped_port=None,
+            nat_type="symmetric",
+            upnp_available=False,
+            can_friend_host=False,
+            recommended_mode="community_relay",
+        )
+
+    monkeypatch.setattr("vitrine.ui.lan_dialog.probe_reachability", _fake_probe)
+    monkeypatch.setattr("vitrine.core.lan.probe_reachability", _fake_probe)
+
+    rt_mgr = RuntimeManager(paths)
+    lan_mgr = LanManager(paths, rt_mgr)
+    lan_dlg = LanDialog(paths, rt_mgr, lan_mgr)
+    _drain_main_loop()
+    monkeypatch.setattr(
+        lan_dlg.lan_manager,
+        "start",
+        lambda cfg, **kw: LanStatus(
+            running=True,
+            pid=12345,
+            mode=cfg.mode,
+            cidr=cfg.cidr,
+            invite_uri="vitrine-lan://v1/test",
+        ),
+    )
+    monkeypatch.setattr(
+        lan_dlg._room_store,
+        "save_room",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("read-only fs")),
+    )
+    lan_dlg._on_create_clicked(lan_dlg._create_btn)
+    deadline = time.monotonic() + 2.0
+    while lan_dlg._busy_action and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+    assert lan_dlg._main_stack.get_visible_child_name() == "active"
+    lan_dlg.emit("closed")
+    _drain_main_loop()

@@ -456,3 +456,45 @@ def test_find_prefix_pids_synthetic_proc(tmp_path: Path) -> None:
     (other_dir / "cmdline").write_bytes(b"/bin/bash\x00")
 
     assert find_prefix_pids(pfx, proc_root=proc_root) == [99999]
+
+
+def test_app_settings_update_fields_and_legacy_compat(tmp_path: Path) -> None:
+    # Defaults are True
+    default_settings = AppSettings()
+    assert default_settings.auto_check_updates is True
+    assert default_settings.auto_update_runtimes is True
+
+    # Legacy games.json without the new fields loads with True defaults
+    paths = resolve_paths(tmp_path / "legacy-root")
+    paths.ensure_dirs()
+    legacy_payload = {
+        "version": CURRENT_SCHEMA,
+        "settings": {
+            "language": "ru",
+            "default_runner": "auto",
+            "default_window_mode": "windowed",
+            "default_resolution": "",
+            "installer_virtual_desktop": True,
+        },
+        "games": {},
+    }
+    paths.games_config.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    loaded_legacy = load_config(paths)
+    assert loaded_legacy.settings.language == "ru"
+    assert loaded_legacy.settings.auto_check_updates is True
+    assert loaded_legacy.settings.auto_update_runtimes is True
+
+    # Explicit False persists and roundtrips cleanly
+    loaded_legacy.settings.auto_check_updates = False
+    loaded_legacy.settings.auto_update_runtimes = False
+    save_config(paths, loaded_legacy)
+    reloaded = load_config(paths)
+    assert reloaded.settings.auto_check_updates is False
+    assert reloaded.settings.auto_update_runtimes is False
+
+    # Safe bool coercion in from_dict (including None -> True default)
+    coerced = AppSettings.from_dict(
+        {"auto_check_updates": 0, "auto_update_runtimes": None}
+    )
+    assert coerced.auto_check_updates is False
+    assert coerced.auto_update_runtimes is True

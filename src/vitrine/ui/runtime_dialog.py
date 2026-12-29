@@ -1,4 +1,4 @@
-"""Runtime Manager dialog for Wine, DXVK, and VKD3D-Proton."""
+"""Runtime Manager dialog for Wine, DXVK, VKD3D-Proton, and EasyTier."""
 
 from __future__ import annotations
 
@@ -11,20 +11,42 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
+from vitrine.core.lan import (
+    LanManager,
+    detect_privilege_method,
+    format_setcap_hint,
+    grant_cap_net_admin,
+)
 from vitrine.core.paths import AppPaths
+from vitrine.core.updater import RuntimeApplyResult, UpdateManager, UpdateReport
 from vitrine.i18n import t
 from vitrine.runners.manager import ReleaseAsset, RuntimeManager
-from vitrine.ui import esc, format_bytes, run_in_thread
+from vitrine.ui import copy_text_to_clipboard, esc, format_bytes, run_in_thread
+
+_KIND_DISPLAY: dict[str, str] = {
+    "wine": "Wine",
+    "dxvk": "DXVK",
+    "vkd3d": "VKD3D-Proton",
+    "easytier": "EasyTier",
+}
+
+_RUNTIME_SECTIONS: tuple[tuple[str, str, str], ...] = (
+    ("wine", "runtimes.wine_group", "runtimes.wine_desc"),
+    ("dxvk", "runtimes.dxvk_group", "runtimes.dxvk_desc"),
+    ("vkd3d", "runtimes.vkd3d_group", "runtimes.vkd3d_desc"),
+    ("easytier", "runtimes.easytier_group", "runtimes.easytier_desc"),
+)
 
 
 class RuntimeDialog(Adw.Dialog):
-    """Manage Wine, DXVK, and VKD3D-Proton runtimes from GitHub Releases."""
+    """Manage Wine, DXVK, VKD3D-Proton, and EasyTier runtimes from GitHub Releases."""
 
     def __init__(
         self,
         paths: AppPaths,
         *,
         on_changed: Callable[[], None] | None = None,
+        is_lan_active_cb: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(
             title=t("runtimes.title"),
@@ -33,11 +55,22 @@ class RuntimeDialog(Adw.Dialog):
         )
         self.paths = paths
         self.manager = RuntimeManager(paths)
+        self.update_manager = UpdateManager(paths, self.manager)
         self._on_changed = on_changed
+        self._is_lan_active_cb: Callable[[], bool] = (
+            is_lan_active_cb if is_lan_active_cb is not None else LanManager(paths).is_running
+        )
+        self._closed = False
         self._busy_kinds: set[str] = set()
+        self._update_check_busy = False
+        self._grant_priv_busy = False
+        self._pending_update_report: UpdateReport | None = None
+        self._easytier_grant_btn: Gtk.Button | None = None
 
         self._groups: dict[str, Adw.PreferencesGroup] = {}
-        self._group_rows: dict[str, list[Gtk.Widget]] = {"wine": [], "dxvk": [], "vkd3d": []}
+        self._group_rows: dict[str, list[Gtk.Widget]] = {
+            kind: [] for kind, _t, _d in _RUNTIME_SECTIONS
+        }
         self._dl_buttons: dict[str, Gtk.Button] = {}
         self._progress_boxes: dict[str, Gtk.Box] = {}
         self._progress_bars: dict[str, Gtk.ProgressBar] = {}
@@ -47,6 +80,9 @@ class RuntimeDialog(Adw.Dialog):
         toolbar_view = Adw.ToolbarView()
 
         header = Adw.HeaderBar()
+        self._check_updates_btn = Gtk.Button(label=t("runtimes.check_updates_btn"))
+        self._check_updates_btn.connect("clicked", self._on_check_or_update_all)
+        header.pack_end(self._check_updates_btn)
         toolbar_view.add_top_bar(header)
 
         scrolled = Gtk.ScrolledWindow()
@@ -61,11 +97,7 @@ class RuntimeDialog(Adw.Dialog):
         )
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
 
-        for kind, title_key, desc_key in (
-            ("wine", "runtimes.wine_group", "runtimes.wine_desc"),
-            ("dxvk", "runtimes.dxvk_group", "runtimes.dxvk_desc"),
-            ("vkd3d", "runtimes.vkd3d_group", "runtimes.vkd3d_desc"),
-        ):
+        for kind, title_key, desc_key in _RUNTIME_SECTIONS:
             section = self._build_kind_section(kind, title_key, desc_key)
             root_box.append(section)
 
@@ -93,8 +125,17 @@ class RuntimeDialog(Adw.Dialog):
         toolbar_view.set_content(scrolled)
         self._toast_overlay.set_child(toolbar_view)
         self.set_child(self._toast_overlay)
+        self.connect("closed", self._on_closed)
 
         self.refresh()
+
+    def _on_closed(self, _dialog: Adw.Dialog) -> None:
+        self._closed = True
+
+    def _show_toast(self, message: str) -> None:
+        if self._closed:
+            return
+        self._toast_overlay.add_toast(Adw.Toast(title=esc(message)))
 
     def _build_kind_section(self, kind: str, title_key: str, desc_key: str) -> Gtk.Box:
         container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -129,8 +170,8 @@ class RuntimeDialog(Adw.Dialog):
         return container
 
     def refresh(self) -> None:
-        """Reload installed runtimes from disk for wine, dxvk, and vkd3d."""
-        for kind in ("wine", "dxvk", "vkd3d"):
+        """Reload installed runtimes from disk for Wine, DXVK, VKD3D, and EasyTier."""
+        for kind, _t, _d in _RUNTIME_SECTIONS:
             self._refresh_kind(kind)
 
     def _refresh_kind(self, kind: str) -> None:
@@ -179,6 +220,241 @@ class RuntimeDialog(Adw.Dialog):
             group.add(row)
             self._group_rows[kind].append(row)
 
+        if kind == "easytier":
+            self._easytier_grant_btn = None
+            bins = self.manager.get_easytier_binaries()
+            if bins is not None:
+                core_bin, _cli_bin = bins
+                method = detect_privilege_method(core_bin)
+                setcap_cmd = format_setcap_hint(core_bin)
+                if method == "cap_net_admin":
+                    priv_sub = t("runtimes.easytier_priv_cap")
+                    priv_icon_name = "emblem-ok-symbolic"
+                    show_copy = False
+                    show_grant = False
+                elif method == "root":
+                    priv_sub = t("runtimes.easytier_priv_root")
+                    priv_icon_name = "emblem-ok-symbolic"
+                    show_copy = False
+                    show_grant = False
+                elif method == "pkexec":
+                    priv_sub = t("runtimes.easytier_priv_pkexec", cmd=setcap_cmd)
+                    priv_icon_name = "dialog-information-symbolic"
+                    show_copy = True
+                    show_grant = True
+                else:
+                    priv_sub = t("runtimes.easytier_priv_none", cmd=setcap_cmd)
+                    priv_icon_name = "dialog-warning-symbolic"
+                    show_copy = True
+                    show_grant = False
+
+                priv_row = Adw.ActionRow(
+                    title=t("runtimes.easytier_priv_title"),
+                    subtitle=priv_sub,
+                    use_markup=False,
+                )
+                priv_row.set_subtitle_selectable(True)
+                priv_row.add_prefix(Gtk.Image.new_from_icon_name(priv_icon_name))
+                if show_grant:
+                    grant_btn = Gtk.Button(
+                        label=t("runtimes.easytier_grant_btn"),
+                        valign=Gtk.Align.CENTER,
+                    )
+                    grant_btn.add_css_class("suggested-action")
+                    grant_btn.set_sensitive(not self._grant_priv_busy)
+                    grant_btn.connect(
+                        "clicked",
+                        lambda _b, cmd=setcap_cmd: self._on_grant_easytier_priv(cmd),
+                    )
+                    priv_row.add_suffix(grant_btn)
+                    self._easytier_grant_btn = grant_btn
+                if show_copy:
+                    copy_btn = Gtk.Button(
+                        icon_name="edit-copy-symbolic",
+                        tooltip_text=t("runtimes.easytier_copy_setcap"),
+                        valign=Gtk.Align.CENTER,
+                    )
+                    copy_btn.add_css_class("flat")
+                    copy_btn.connect(
+                        "clicked",
+                        lambda _b, cmd=setcap_cmd: self._copy_setcap_cmd(cmd),
+                    )
+                    priv_row.add_suffix(copy_btn)
+                group.add(priv_row)
+                self._group_rows[kind].append(priv_row)
+
+    def _copy_setcap_cmd(self, cmd: str) -> None:
+        copy_text_to_clipboard(self, cmd)
+        self._show_toast(t("common.copied"))
+
+    def _on_grant_easytier_priv(self, fallback_cmd: str) -> None:
+        if self._grant_priv_busy or self._closed:
+            return
+        self._grant_priv_busy = True
+        if self._easytier_grant_btn is not None:
+            self._easytier_grant_btn.set_sensitive(False)
+            self._easytier_grant_btn.set_label(t("runtimes.easytier_granting"))
+
+        def _work() -> str:
+            return grant_cap_net_admin(self.paths, self.manager)
+
+        def _done(_method: str) -> None:
+            if self._closed:
+                return
+            self._grant_priv_busy = False
+            self._refresh_kind("easytier")
+            self._notify_changed()
+            self._show_toast(t("runtimes.easytier_granted_toast"))
+
+        def _err(exc: Exception) -> None:
+            if self._closed:
+                return
+            self._grant_priv_busy = False
+            if self._easytier_grant_btn is not None:
+                self._easytier_grant_btn.set_sensitive(True)
+                self._easytier_grant_btn.set_label(t("runtimes.easytier_grant_btn"))
+            if isinstance(exc, FileNotFoundError):
+                copy_text_to_clipboard(self, fallback_cmd)
+            self._show_toast(t("runtimes.easytier_grant_failed", error=str(exc)))
+
+        run_in_thread(_work, on_done=_done, on_error=_err)
+
+    def _on_check_or_update_all(self, _btn: Gtk.Button) -> None:
+        if self._update_check_busy or self._closed:
+            return
+        if self._pending_update_report is not None and any(
+            item.is_update for item in self._pending_update_report.runtimes
+        ):
+            self._apply_all_runtime_updates(self._pending_update_report)
+            return
+
+        self._update_check_busy = True
+        self._check_updates_btn.set_sensitive(False)
+        self._check_updates_btn.set_label(t("runtimes.checking_updates"))
+
+        def _work() -> UpdateReport:
+            return self.update_manager.check_updates(force=True, include_runtimes=True)
+
+        def _done(report: UpdateReport) -> None:
+            if self._closed:
+                return
+            self._update_check_busy = False
+            self._check_updates_btn.set_sensitive(True)
+            available = [r for r in report.runtimes if r.is_update]
+            if available:
+                self._pending_update_report = report
+                self._check_updates_btn.set_label(t("runtimes.update_all_btn"))
+                self._check_updates_btn.add_css_class("suggested-action")
+                items = ", ".join(
+                    f"{_KIND_DISPLAY.get(r.kind, r.kind.upper())} {r.latest_asset.tag}"
+                    for r in available
+                )
+                self._show_toast(t("runtimes.updates_found", items=items))
+            else:
+                self._pending_update_report = None
+                self._check_updates_btn.set_label(t("runtimes.check_updates_btn"))
+                self._check_updates_btn.remove_css_class("suggested-action")
+                if report.error:
+                    self._show_toast(t("update.toast_check_failed", error=report.error))
+                else:
+                    self._show_toast(t("runtimes.no_updates"))
+
+        def _err(exc: Exception) -> None:
+            if self._closed:
+                return
+            self._update_check_busy = False
+            self._check_updates_btn.set_sensitive(True)
+            self._check_updates_btn.set_label(t("runtimes.check_updates_btn"))
+            self._show_toast(t("update.toast_check_failed", error=str(exc)))
+
+        run_in_thread(_work, on_done=_done, on_error=_err)
+
+    def _apply_all_runtime_updates(self, report: UpdateReport) -> None:
+        if self._update_check_busy or self._closed:
+            return
+        self._update_check_busy = True
+        self._check_updates_btn.set_sensitive(False)
+        self._check_updates_btn.set_label(t("runtimes.updating_all"))
+
+        def _progress(kind: str, downloaded: int, total: int) -> None:
+            def _ui() -> bool:
+                if self._closed or kind not in self._progress_boxes:
+                    return False
+                self._progress_boxes[kind].set_visible(True)
+                if total > 0:
+                    frac = min(1.0, downloaded / float(total))
+                    pct = int(frac * 100)
+                    self._progress_bars[kind].set_fraction(frac)
+                    self._progress_labels[kind].set_text(
+                        t("runtimes.downloading", name=_KIND_DISPLAY.get(kind, kind.upper()), percent=pct)
+                    )
+                else:
+                    self._progress_bars[kind].pulse()
+                    self._progress_labels[kind].set_text(
+                        t(
+                            "runtimes.downloading_unknown",
+                            name=_KIND_DISPLAY.get(kind, kind.upper()),
+                            size=format_bytes(downloaded),
+                        )
+                    )
+                return False
+
+            GLib.idle_add(_ui)
+
+        def _work() -> RuntimeApplyResult:
+            return self.update_manager.apply_runtime_updates(
+                report,
+                progress_cb=_progress,
+                is_lan_active_cb=self._is_lan_active_cb,
+            )
+
+        def _done(result: RuntimeApplyResult) -> None:
+            if self._closed:
+                return
+            self._update_check_busy = False
+            self._pending_update_report = None
+            self._check_updates_btn.set_sensitive(True)
+            self._check_updates_btn.set_label(t("runtimes.check_updates_btn"))
+            self._check_updates_btn.remove_css_class("suggested-action")
+            for kind, _t, _d in _RUNTIME_SECTIONS:
+                if kind not in self._busy_kinds:
+                    self._progress_boxes[kind].set_visible(False)
+            self.refresh()
+            self._notify_changed()
+
+            if result.updated:
+                tag_by_kind = {r.kind: r.latest_asset.tag for r in report.runtimes}
+                items = ", ".join(
+                    f"{_KIND_DISPLAY.get(k, k.upper())} {tag_by_kind.get(k, '')}".strip()
+                    for k in result.updated
+                )
+                if result.easytier_needs_cap_refresh:
+                    self._show_toast(t("update.toast_runtimes_updated_cap", items=items))
+                else:
+                    self._show_toast(t("update.toast_runtimes_updated", items=items))
+            elif result.deferred:
+                items = ", ".join(_KIND_DISPLAY.get(k, k.upper()) for k in result.deferred)
+                self._show_toast(t("update.toast_runtimes_deferred", items=items))
+            elif result.failed:
+                first_err = next(iter(result.failed.values()))
+                self._show_toast(t("runtimes.install_failed", error=first_err))
+            else:
+                self._show_toast(t("runtimes.no_updates"))
+
+        def _err(exc: Exception) -> None:
+            if self._closed:
+                return
+            self._update_check_busy = False
+            self._check_updates_btn.set_sensitive(True)
+            self._check_updates_btn.set_label(t("runtimes.check_updates_btn"))
+            self._check_updates_btn.remove_css_class("suggested-action")
+            for kind, _t, _d in _RUNTIME_SECTIONS:
+                if kind not in self._busy_kinds:
+                    self._progress_boxes[kind].set_visible(False)
+            self._show_toast(t("runtimes.install_failed", error=str(exc)))
+
+        run_in_thread(_work, on_done=_done, on_error=_err)
+
     def _notify_changed(self) -> None:
         if self._on_changed is not None:
             self._on_changed()
@@ -200,16 +476,16 @@ class RuntimeDialog(Adw.Dialog):
             self.manager.delete_runtime(kind, tag)
 
         def _done(_res: object) -> None:
+            if self._closed:
+                return
             self._refresh_kind(kind)
             self._notify_changed()
-            self._toast_overlay.add_toast(
-                Adw.Toast(title=esc(t("runtimes.deleted_toast", kind=kind.upper(), tag=tag)))
-            )
+            self._show_toast(t("runtimes.deleted_toast", kind=kind.upper(), tag=tag))
 
         def _err(exc: Exception) -> None:
-            self._toast_overlay.add_toast(
-                Adw.Toast(title=esc(t("runtimes.delete_failed", error=str(exc))))
-            )
+            if self._closed:
+                return
+            self._show_toast(t("runtimes.delete_failed", error=str(exc)))
 
         run_in_thread(_work, on_done=_done, on_error=_err)
 
@@ -230,6 +506,8 @@ class RuntimeDialog(Adw.Dialog):
 
             def _progress(downloaded: int, total: int) -> None:
                 def _ui() -> bool:
+                    if self._closed:
+                        return False
                     if total > 0:
                         frac = min(1.0, downloaded / float(total))
                         pct = int(frac * 100)
@@ -246,33 +524,33 @@ class RuntimeDialog(Adw.Dialog):
 
                 GLib.idle_add(_ui)
 
-            GLib.idle_add(
-                lambda: (
+            def _set_start() -> bool:
+                if not self._closed:
                     self._progress_labels[kind].set_text(
                         t("runtimes.downloading", name=asset.name, percent=0)
-                    ),
-                    False,
-                )[1]
-            )
+                    )
+                return False
+
+            GLib.idle_add(_set_start)
             self.manager.install_release(asset, set_current=True, progress_cb=_progress)
             return asset
 
         def _done(asset: ReleaseAsset) -> None:
+            if self._closed:
+                return
             self._busy_kinds.discard(kind)
             self._dl_buttons[kind].set_sensitive(True)
             self._progress_boxes[kind].set_visible(False)
             self._refresh_kind(kind)
             self._notify_changed()
-            self._toast_overlay.add_toast(
-                Adw.Toast(title=esc(t("runtimes.installed_toast", kind=kind.upper(), tag=asset.tag)))
-            )
+            self._show_toast(t("runtimes.installed_toast", kind=kind.upper(), tag=asset.tag))
 
         def _err(exc: Exception) -> None:
+            if self._closed:
+                return
             self._busy_kinds.discard(kind)
             self._dl_buttons[kind].set_sensitive(True)
             self._progress_boxes[kind].set_visible(False)
-            self._toast_overlay.add_toast(
-                Adw.Toast(title=esc(t("runtimes.install_failed", error=str(exc))))
-            )
+            self._show_toast(t("runtimes.install_failed", error=str(exc)))
 
         run_in_thread(_work, on_done=_done, on_error=_err)

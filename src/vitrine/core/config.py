@@ -72,6 +72,8 @@ class AppSettings:
     default_window_mode: str = "windowed"
     default_resolution: str = ""
     installer_virtual_desktop: bool = True
+    auto_check_updates: bool = True
+    auto_update_runtimes: bool = True
 
     def __post_init__(self) -> None:
         self.language = str(self.language or "auto").strip() or "auto"
@@ -88,6 +90,8 @@ class AppSettings:
         else:
             self.default_resolution = ""
         self.installer_virtual_desktop = bool(self.installer_virtual_desktop)
+        self.auto_check_updates = bool(self.auto_check_updates)
+        self.auto_update_runtimes = bool(self.auto_update_runtimes)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,18 +100,24 @@ class AppSettings:
             "default_window_mode": self.default_window_mode,
             "default_resolution": self.default_resolution,
             "installer_virtual_desktop": self.installer_virtual_desktop,
+            "auto_check_updates": self.auto_check_updates,
+            "auto_update_runtimes": self.auto_update_runtimes,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> AppSettings:
         if not isinstance(raw, Mapping):
             return cls()
+        raw_auto_check = raw.get("auto_check_updates")
+        raw_auto_runtimes = raw.get("auto_update_runtimes")
         return cls(
             language=str(raw.get("language") or "auto"),
             default_runner=str(raw.get("default_runner") or "auto"),
             default_window_mode=str(raw.get("default_window_mode") or "windowed"),
             default_resolution=str(raw.get("default_resolution") or ""),
             installer_virtual_desktop=bool(raw.get("installer_virtual_desktop", True)),
+            auto_check_updates=(True if raw_auto_check is None else bool(raw_auto_check)),
+            auto_update_runtimes=(True if raw_auto_runtimes is None else bool(raw_auto_runtimes)),
         )
 
 

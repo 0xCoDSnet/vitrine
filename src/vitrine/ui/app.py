@@ -91,6 +91,9 @@ class VitrineApp(Adw.Application):
         elif self._open_dialog == "runtimes":
             self._open_dialog = None
             GLib.idle_add(lambda: (win.open_runtime_dialog(), False)[1])
+        elif self._open_dialog == "lan":
+            self._open_dialog = None
+            GLib.idle_add(lambda: (win.open_lan_dialog(), False)[1])
 
     def do_open(self, files: list[Gio.File], n_files: int, hint: str) -> None:
         win = self._ensure_window()
@@ -100,6 +103,11 @@ class VitrineApp(Adw.Application):
                 inst = Path(path_str)
                 GLib.idle_add(lambda p=inst: (win.open_installer_dialog(installer_file=p), False)[1])
                 break
+
+    def do_shutdown(self) -> None:
+        if self.window is not None:
+            self.window.cleanup_lan()
+        Adw.Application.do_shutdown(self)
 
 
 def main(
