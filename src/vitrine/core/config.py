@@ -74,6 +74,7 @@ class AppSettings:
     installer_virtual_desktop: bool = True
     auto_check_updates: bool = True
     auto_update_runtimes: bool = True
+    lan_default_relay: str = ""
 
     def __post_init__(self) -> None:
         self.language = str(self.language or "auto").strip() or "auto"
@@ -92,6 +93,18 @@ class AppSettings:
         self.installer_virtual_desktop = bool(self.installer_virtual_desktop)
         self.auto_check_updates = bool(self.auto_check_updates)
         self.auto_update_runtimes = bool(self.auto_update_runtimes)
+        raw_relay = (
+            self.lan_default_relay.strip()
+            if isinstance(self.lan_default_relay, str)
+            else ""
+        )
+        if raw_relay and (
+            len(raw_relay) > 256
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in raw_relay)
+        ):
+            self.lan_default_relay = ""
+        else:
+            self.lan_default_relay = raw_relay
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,6 +115,7 @@ class AppSettings:
             "installer_virtual_desktop": self.installer_virtual_desktop,
             "auto_check_updates": self.auto_check_updates,
             "auto_update_runtimes": self.auto_update_runtimes,
+            "lan_default_relay": self.lan_default_relay,
         }
 
     @classmethod
@@ -110,6 +124,7 @@ class AppSettings:
             return cls()
         raw_auto_check = raw.get("auto_check_updates")
         raw_auto_runtimes = raw.get("auto_update_runtimes")
+        raw_relay = raw.get("lan_default_relay")
         return cls(
             language=str(raw.get("language") or "auto"),
             default_runner=str(raw.get("default_runner") or "auto"),
@@ -118,6 +133,7 @@ class AppSettings:
             installer_virtual_desktop=bool(raw.get("installer_virtual_desktop", True)),
             auto_check_updates=(True if raw_auto_check is None else bool(raw_auto_check)),
             auto_update_runtimes=(True if raw_auto_runtimes is None else bool(raw_auto_runtimes)),
+            lan_default_relay=(raw_relay if isinstance(raw_relay, str) else ""),
         )
 
 

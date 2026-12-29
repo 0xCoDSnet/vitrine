@@ -109,6 +109,42 @@ def test_validate_and_slugify_id() -> None:
         assert validate_id(slug) == slug
 
 
+def test_app_settings_lan_default_relay_roundtrip_and_legacy_compat(tmp_path: Path) -> None:
+    assert CURRENT_SCHEMA == 1
+    paths = resolve_paths(tmp_path / "relay-settings")
+    paths.ensure_dirs()
+
+    # 1. Legacy v1 games.json without lan_default_relay loads cleanly with ""
+    legacy_payload = {
+        "version": 1,
+        "settings": {
+            "language": "ru",
+            "default_runner": "auto",
+            "default_window_mode": "windowed",
+        },
+        "games": {},
+    }
+    paths.games_config.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    loaded_legacy = load_config(paths)
+    assert loaded_legacy.version == 1
+    assert loaded_legacy.settings.language == "ru"
+    assert loaded_legacy.settings.lan_default_relay == ""
+
+    # 2. Round-trip with surrounding whitespace stripped
+    update_config(
+        paths,
+        lambda c: setattr(c.settings, "lan_default_relay", "  tcp://relay.example.net:11010  "),
+    )
+    loaded = load_config(paths)
+    assert loaded.settings.lan_default_relay == "tcp://relay.example.net:11010"
+    assert loaded.to_dict()["settings"]["lan_default_relay"] == "tcp://relay.example.net:11010"
+
+    # 3. Corrupt/control-char or non-string value clamped to "" without breaking load
+    assert AppSettings.from_dict({"lan_default_relay": "tcp://evil\n.host:11010"}).lan_default_relay == ""
+    assert AppSettings.from_dict({"lan_default_relay": "tcp://has space:11010"}).lan_default_relay == ""
+    assert AppSettings.from_dict({"lan_default_relay": 12345}).lan_default_relay == ""
+
+
 def test_config_roundtrip_and_invalid_id_rejected(tmp_path: Path) -> None:
     paths = resolve_paths(tmp_path / "root")
     entry = GameEntry(

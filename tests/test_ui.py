@@ -45,6 +45,8 @@ def test_i18n_en_ru_key_and_placeholder_parity() -> None:
         en_ph = set(_PLACEHOLDER_RE.findall(en_val))
         ru_ph = set(_PLACEHOLDER_RE.findall(ru_val))
         assert en_ph == ru_ph, f"Placeholder mismatch for {key}: EN={en_ph} vs RU={ru_ph}"
+        assert "public.easytier.top" not in en_val, f"Dead public relay referenced in EN {key}"
+        assert "public.easytier.top" not in ru_val, f"Dead public relay referenced in RU {key}"
 
     # Verify EasyTier / Virtual LAN localization keys are present in both locales
     assert "menu.lan" in en_keys
@@ -576,11 +578,11 @@ def test_lan_dialog_states_and_lifecycle(
     assert dlg_setup._cgnat_card.get_visible() is False
     assert dlg_setup._relay_entry.get_visible() is True
 
-    # Switch to community_relay (3) -> relay entry hidden
+    # Switch to community_relay (3) -> relay entry visible (explicit relay required)
     dlg_setup._mode_combo.set_selected(3)
     _drain_main_loop()
     assert dlg_setup._selected_mode() == "community_relay"
-    assert dlg_setup._relay_entry.get_visible() is False
+    assert dlg_setup._relay_entry.get_visible() is True
     dlg_setup.emit("closed")
 
     # 4. Active session view + peer rendering + close hygiene (does not stop LAN)
@@ -1087,7 +1089,11 @@ def test_lan_dialog_saved_rooms_auto_install_and_privileges(
     # 1. Saved rooms display, active badge, 1-click switch, and delete
     _create_fake_easytier(paths, "v2.4.5")
     cfg_a = generate_room_config(mode="friend_host", room_name="Alpha Squad")
-    cfg_b = generate_room_config(mode="community_relay", room_name="Beta Relay")
+    cfg_b = generate_room_config(
+        mode="community_relay",
+        relays=["tcp://community.example.net:11010"],
+        room_name="Beta Relay",
+    )
     room_a = store.save_room(cfg_a, is_host=True)
     room_b = store.save_room(cfg_b, is_host=False)
 
@@ -1465,14 +1471,14 @@ def test_ui_remediation_restart_banner_lan_save_error_and_runtime_lan_cb(
 
     def _fake_probe(**_kw: Any) -> ReachabilityReport:
         return ReachabilityReport(
-            has_ipv6=False,
-            ipv6_addr=None,
-            public_ipv4=None,
-            mapped_port=None,
-            nat_type="symmetric",
+            has_ipv6=True,
+            ipv6_addr="2001:db8::42",
+            public_ipv4="1.2.3.4",
+            mapped_port=36452,
+            nat_type="direct",
             upnp_available=False,
-            can_friend_host=False,
-            recommended_mode="community_relay",
+            can_friend_host=True,
+            recommended_mode="friend_host",
         )
 
     monkeypatch.setattr("vitrine.ui.lan_dialog.probe_reachability", _fake_probe)
@@ -1506,3 +1512,231 @@ def test_ui_remediation_restart_banner_lan_save_error_and_runtime_lan_cb(
     assert lan_dlg._main_stack.get_visible_child_name() == "active"
     lan_dlg.emit("closed")
     _drain_main_loop()
+
+
+@requires_gtk
+def test_lan_dialog_relay_required_expander_persistence_and_white_ipv4_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+    import time
+
+    from vitrine.core.lan import LanManager, LanStatus, ReachabilityReport
+    from vitrine.runners.manager import RuntimeManager
+    from vitrine.ui.lan_dialog import LanDialog
+
+    set_language("en")
+    paths = _make_paths(tmp_path)
+    _create_fake_easytier(paths, "v2.4.5")
+    rt_mgr = RuntimeManager(paths)
+    lan_mgr = LanManager(paths, rt_mgr)
+
+    # 1. White IPv4 without UPnP -> _build_host_endpoints uses listen_port (11010), NOT mapped_port (36452)
+    white_ipv4_report = ReachabilityReport(
+        has_ipv6=False,
+        ipv6_addr=None,
+        public_ipv4="1.2.3.4",
+        mapped_port=36452,
+        nat_type="direct",
+        upnp_available=False,
+        can_friend_host=True,
+        recommended_mode="friend_host",
+    )
+    monkeypatch.setattr("vitrine.ui.lan_dialog.probe_reachability", lambda **_kw: white_ipv4_report)
+    dlg_port = LanDialog(paths, rt_mgr, lan_mgr)
+    dlg_port._reachability = white_ipv4_report
+    relays, eps = dlg_port._build_host_endpoints("friend_host", "", 11010)
+    assert relays == []
+    assert eps == ["tcp://1.2.3.4:11010", "udp://1.2.3.4:11010"]
+
+    upnp_report = ReachabilityReport(
+        has_ipv6=False,
+        ipv6_addr=None,
+        public_ipv4="1.2.3.4",
+        mapped_port=22222,
+        nat_type="nat_upnp",
+        upnp_available=True,
+        can_friend_host=True,
+        recommended_mode="friend_host",
+    )
+    dlg_port._reachability = upnp_report
+    _, eps_upnp = dlg_port._build_host_endpoints("friend_host", "", 11010)
+    assert eps_upnp == ["tcp://1.2.3.4:22222", "udp://1.2.3.4:22222"]
+    dlg_port.emit("closed")
+    _drain_main_loop()
+
+    # 2. NAT without relay in auto mode -> auto-selects fastest public community node in 1 click,
+    #    keeps advanced_expander collapsed, does NOT overwrite lan_default_relay, and shows RTT toast
+    nat_report = ReachabilityReport(
+        has_ipv6=False,
+        ipv6_addr=None,
+        public_ipv4="198.51.100.5",
+        mapped_port=41000,
+        nat_type="nat",
+        upnp_available=False,
+        can_friend_host=False,
+        recommended_mode="custom_relay",
+    )
+    monkeypatch.setattr("vitrine.ui.lan_dialog.probe_reachability", lambda **_kw: nat_report)
+    monkeypatch.setattr("vitrine.core.lan.probe_reachability", lambda **_kw: nat_report)
+    monkeypatch.setattr(
+        "vitrine.core.lan.select_fastest_public_relay",
+        lambda **_kw: ("tcp://et.basd1.de:11010", 84.6),
+    )
+
+    dlg_pub = LanDialog(paths, rt_mgr, lan_mgr)
+    deadline = time.monotonic() + 2.0
+    while dlg_pub._reachability is None and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+
+    pub_toasts: list[str] = []
+    monkeypatch.setattr(dlg_pub, "_show_toast", lambda msg: pub_toasts.append(msg))
+    started_pub_cfgs: list[Any] = []
+    monkeypatch.setattr(
+        dlg_pub.lan_manager,
+        "start",
+        lambda cfg, **kw: (
+            started_pub_cfgs.append(cfg),
+            LanStatus(
+                running=True,
+                pid=54320,
+                local_ip=cfg.host_ip,
+                network_name=cfg.network_name,
+                room_name=cfg.room_name,
+                mode=cfg.mode,
+                cidr=cfg.cidr,
+            ),
+        )[1],
+    )
+
+    assert dlg_pub._selected_mode() == "auto"
+    assert dlg_pub._advanced_expander.get_expanded() is False
+    # Verify text typed in hidden _relay_entry under friend_host does NOT leak when switched back to auto
+    from vitrine.ui import select_combo_key
+
+    select_combo_key(dlg_pub._mode_combo, dlg_pub._mode_keys, "friend_host")
+    dlg_pub._relay_entry.set_text("tcp://10.0.0.99:11010")
+    select_combo_key(dlg_pub._mode_combo, dlg_pub._mode_keys, "auto")
+    dlg_pub._on_create_clicked(dlg_pub._create_btn)
+    deadline = time.monotonic() + 2.0
+    while dlg_pub._busy_action and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+
+    assert dlg_pub._main_stack.get_visible_child_name() == "active"
+    assert dlg_pub._advanced_expander.get_expanded() is False
+    assert started_pub_cfgs[-1].mode == "community_relay"
+    assert started_pub_cfgs[-1].peers == ("tcp://et.basd1.de:11010",)
+    assert load_config(paths).settings.lan_default_relay == ""
+    assert any("85" in msg and "E2EE" in msg for msg in pub_toasts)
+    dlg_pub.emit("closed")
+    _drain_main_loop()
+
+    # 2b. community_relay with empty relay field auto-selects public node without overwriting lan_default_relay
+    monkeypatch.setattr(
+        "vitrine.ui.lan_dialog.select_fastest_public_relay",
+        lambda **_kw: ("tcp://et1.fuis.top:11010", 37.1),
+    )
+    dlg_comm = LanDialog(paths, rt_mgr, lan_mgr)
+    _drain_main_loop()
+    comm_toasts: list[str] = []
+    monkeypatch.setattr(dlg_comm, "_show_toast", lambda msg: comm_toasts.append(msg))
+    started_comm_cfgs: list[Any] = []
+    monkeypatch.setattr(
+        dlg_comm.lan_manager,
+        "start",
+        lambda cfg, **kw: (
+            started_comm_cfgs.append(cfg),
+            LanStatus(
+                running=True,
+                pid=54322,
+                local_ip=cfg.host_ip,
+                network_name=cfg.network_name,
+                room_name=cfg.room_name,
+                mode=cfg.mode,
+                cidr=cfg.cidr,
+            ),
+        )[1],
+    )
+    select_combo_key(dlg_comm._mode_combo, dlg_comm._mode_keys, "community_relay")
+    dlg_comm._relay_entry.set_text("")
+    dlg_comm._on_create_clicked(dlg_comm._create_btn)
+    deadline = time.monotonic() + 2.0
+    while dlg_comm._busy_action and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+
+    assert dlg_comm._main_stack.get_visible_child_name() == "active"
+    assert started_comm_cfgs[-1].mode == "community_relay"
+    assert started_comm_cfgs[-1].peers == ("tcp://et1.fuis.top:11010",)
+    assert load_config(paths).settings.lan_default_relay == ""
+    assert any("37" in msg and "E2EE" in msg for msg in comm_toasts)
+    dlg_comm.emit("closed")
+    _drain_main_loop()
+
+    # 2c. NAT without relay when all public community relays are unreachable ->
+    #     RelayUnreachableError expands advanced_expander & selects custom_relay
+    from vitrine.core.lan import RelayUnreachableError
+
+    monkeypatch.setattr(
+        "vitrine.core.lan.select_fastest_public_relay",
+        lambda **_kw: (_ for _ in ()).throw(RelayUnreachableError("all public nodes down")),
+    )
+    dlg_nat = LanDialog(paths, rt_mgr, lan_mgr)
+    deadline = time.monotonic() + 2.0
+    while dlg_nat._reachability is None and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+
+    assert dlg_nat._selected_mode() == "auto"
+    assert dlg_nat._advanced_expander.get_expanded() is False
+    dlg_nat._on_create_clicked(dlg_nat._create_btn)
+    deadline = time.monotonic() + 2.0
+    while dlg_nat._busy_action and time.monotonic() < deadline:
+        _drain_main_loop(10)
+        time.sleep(0.01)
+
+    assert dlg_nat._main_stack.get_visible_child_name() == "setup"
+    assert dlg_nat._advanced_expander.get_expanded() is True
+    assert dlg_nat._selected_mode() == "custom_relay"
+    assert dlg_nat._create_btn.get_sensitive() is True
+
+    # 3. Enter a live local TCP relay -> succeeds and persists lan_default_relay in games.json
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        live_uri = f"tcp://127.0.0.1:{srv.getsockname()[1]}"
+
+        monkeypatch.setattr(
+            dlg_nat.lan_manager,
+            "start",
+            lambda cfg, **kw: LanStatus(
+                running=True,
+                pid=54321,
+                local_ip=cfg.host_ip,
+                network_name=cfg.network_name,
+                room_name=cfg.room_name,
+                mode=cfg.mode,
+                cidr=cfg.cidr,
+            ),
+        )
+        dlg_nat._relay_entry.set_text(live_uri)
+        dlg_nat._on_create_clicked(dlg_nat._create_btn)
+        deadline = time.monotonic() + 2.0
+        while dlg_nat._busy_action and time.monotonic() < deadline:
+            _drain_main_loop(10)
+            time.sleep(0.01)
+
+        assert dlg_nat._main_stack.get_visible_child_name() == "active"
+        assert load_config(paths).settings.lan_default_relay == live_uri
+        dlg_nat.emit("closed")
+        _drain_main_loop()
+
+        # 4. Reopening LanDialog pre-populates _relay_entry from saved lan_default_relay
+        dlg_reopen = LanDialog(paths, rt_mgr, lan_mgr)
+        _drain_main_loop()
+        assert dlg_reopen._relay_entry.get_text() == live_uri
+        dlg_reopen.emit("closed")
+        _drain_main_loop()

@@ -4,6 +4,19 @@ All notable changes to Vitrine are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-29
+
+### Added
+
+- **Automatic public relay selection & pre-checks (`vitrine.core.lan`, `vitrine.core.config`, `vitrine.cli`)**:
+  - Automatic fastest public community relay selection in `auto` and empty `community_relay` modes (parallel RTT race across curated seeds + HTTPS dynamic directory fallback with strict global-IP anti-SSRF and pinned-IP TLS checks).
+  - Live fail-fast relay reachability pre-checks (`probe_relay_latency` / `verify_relays_reachable`), persisted `AppSettings.lan_default_relay` for user-provided custom relays, and `--no-public-relay` / `--no-verify-relay` CLI flags.
+
+### Fixed
+
+- **LAN relay fallback & endpoint mapping (`vitrine.core.lan`)**:
+  - Removed deprecated `public.easytier.top` auto-fallback and fixed white-IPv4 `friend_host` endpoint port mapping (only use `mapped_port` when UPnP is active; otherwise use `listen_port`).
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

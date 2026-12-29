@@ -13,6 +13,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk
 
+from vitrine.core.config import load_config, update_config
 from vitrine.core.lan import (
     DEFAULT_LISTEN_PORT,
     LanCreateMode,
@@ -23,14 +24,18 @@ from vitrine.core.lan import (
     LanStatus,
     PeerInfo,
     ReachabilityReport,
+    RelayRequiredError,
+    RelayUnreachableError,
     SavedLanRoom,
     decode_invite,
     detect_privilege_method,
     encode_invite,
     generate_room_config,
     grant_cap_net_admin,
+    host_endpoints_from_report,
     probe_reachability,
     resolve_auto_room_params,
+    select_fastest_public_relay,
 )
 from vitrine.core.paths import AppPaths
 from vitrine.i18n import t
@@ -102,6 +107,7 @@ class LanDialog(Adw.Dialog):
         self._on_open_runtimes = on_open_runtimes
         self._local_room: LanRoomConfig | None = None
         self._active_network_name: str = ""
+        self._default_relay: str = self._load_default_relay()
 
         self._closed = False
         self._probing = False
@@ -436,6 +442,8 @@ class LanDialog(Adw.Dialog):
         self._advanced_expander.add_row(self._mode_combo)
 
         self._relay_entry = Adw.EntryRow(title=t("lan.endpoint_field"), use_markup=False)
+        if self._default_relay:
+            self._relay_entry.set_text(self._default_relay)
         self._advanced_expander.add_row(self._relay_entry)
 
         self._port_spin = Adw.SpinRow.new_with_range(1, 65535, 1)
@@ -520,12 +528,31 @@ class LanDialog(Adw.Dialog):
     def _on_mode_changed(self, _combo: Adw.ComboRow, _pspec: object) -> None:
         self._update_mode_fields()
 
+    def _load_default_relay(self) -> str:
+        try:
+            return load_config(self.paths).settings.lan_default_relay
+        except (OSError, ValueError):
+            return ""
+
+    def _save_default_relay(self, relay_uri: str) -> None:
+        cleaned = relay_uri.strip()
+        if not cleaned:
+            return
+        try:
+            update_config(
+                self.paths,
+                lambda c: setattr(c.settings, "lan_default_relay", cleaned),
+            )
+            self._default_relay = cleaned
+        except (OSError, ValueError):
+            logger.warning("Failed to persist lan_default_relay %r", cleaned, exc_info=True)
+
     def _update_mode_fields(self) -> None:
         mode = self._selected_mode()
         if mode == "friend_host":
             self._relay_entry.set_title(t("lan.endpoint_field"))
             self._relay_entry.set_visible(True)
-        elif mode == "custom_relay":
+        elif mode in ("custom_relay", "community_relay"):
             self._relay_entry.set_title(t("lan.relay_field"))
             self._relay_entry.set_visible(True)
         else:
@@ -611,21 +638,11 @@ class LanDialog(Adw.Dialog):
         listen_port: int,
     ) -> tuple[list[str], list[str]]:
         manual = _split_uri_list(raw_field)
-        if mode == "custom_relay":
+        if mode in ("custom_relay", "community_relay"):
             return manual, []
-        if mode == "community_relay":
-            return [], []
 
         endpoints: list[str] = list(manual)
-        report = self._reachability
-        if report is not None:
-            if report.ipv6_addr:
-                endpoints.append(f"tcp://[{report.ipv6_addr}]:{listen_port}")
-                endpoints.append(f"udp://[{report.ipv6_addr}]:{listen_port}")
-            if report.public_ipv4:
-                mapped = report.mapped_port or listen_port
-                endpoints.append(f"tcp://{report.public_ipv4}:{mapped}")
-                endpoints.append(f"udp://{report.public_ipv4}:{mapped}")
+        endpoints.extend(host_endpoints_from_report(self._reachability, listen_port))
         return [], endpoints
 
     def _on_create_clicked(self, _btn: Gtk.Button) -> None:
@@ -637,31 +654,57 @@ class LanDialog(Adw.Dialog):
         listen_port = int(self._port_spin.get_value())
 
         if mode == "custom_relay" and not raw_relay:
+            self._advanced_expander.set_expanded(True)
+            self._relay_entry.grab_focus()
             self._show_toast(t("lan.error_relay_required"))
             return
 
         cached_report = self._reachability
+        default_relay = self._default_relay
         self._set_busy(True)
         self._create_btn.set_label(t("lan.starting"))
         self._set_action_status(t("lan.step_connecting"), None)
 
-        def _work() -> tuple[LanRoomConfig, LanStatus, ReachabilityReport | None]:
+        def _work() -> tuple[LanRoomConfig, LanStatus, ReachabilityReport | None, float | None]:
             self._ensure_easytier_installed()
             resolved_report = cached_report
+            should_verify_in_start = False
+            auto_public_rtt_ms: float | None = None
             if mode == "auto":
-                self._set_action_status_async(t("lan.step_probing"), None)
+                if resolved_report is None:
+                    self._set_action_status_async(t("lan.step_probing"), None)
+                    resolved_report = probe_reachability(listen_port=listen_port)
+                if not resolved_report.can_friend_host:
+                    if default_relay:
+                        self._set_action_status_async(t("lan.step_verifying_relay"), None)
+                    else:
+                        self._set_action_status_async(t("lan.step_selecting_relay"), None)
                 resolution = resolve_auto_room_params(
                     "auto",
-                    report=cached_report,
+                    report=resolved_report,
+                    default_relay=default_relay,
+                    verify_relays=True,
                     listen_port=listen_port,
+                    allow_public_discovery=True,
                 )
                 resolved_report = resolution.reachability
+                auto_public_rtt_ms = resolution.relay_rtt_ms
                 cfg = generate_room_config(
                     mode=resolution.mode,
+                    relays=resolution.relays,
                     room_name=room_name,
                     listen_port=listen_port,
                     host_endpoints=resolution.host_endpoints,
                     reachability=resolution.reachability,
+                )
+            elif mode == "community_relay" and not raw_relay:
+                self._set_action_status_async(t("lan.step_selecting_relay"), None)
+                best_uri, auto_public_rtt_ms = select_fastest_public_relay()
+                cfg = generate_room_config(
+                    mode="community_relay",
+                    relays=[best_uri],
+                    room_name=room_name,
+                    listen_port=listen_port,
                 )
             else:
                 relays, host_endpoints = self._build_host_endpoints(mode, raw_relay, listen_port)
@@ -672,9 +715,17 @@ class LanDialog(Adw.Dialog):
                     listen_port=listen_port,
                     host_endpoints=host_endpoints,
                 )
+                if mode in ("custom_relay", "community_relay"):
+                    self._set_action_status_async(t("lan.step_verifying_relay"), None)
+                    should_verify_in_start = True
 
             self._set_action_status_async(t("lan.step_connecting"), None)
-            status = self.lan_manager.start(cfg, is_host=True, auto_cleanup_on_exit=True)
+            status = self.lan_manager.start(
+                cfg,
+                is_host=True,
+                auto_cleanup_on_exit=True,
+                verify_relays=should_verify_in_start,
+            )
             try:
                 self._room_store.save_room(cfg, is_host=True)
             except (OSError, ValueError):
@@ -683,20 +734,31 @@ class LanDialog(Adw.Dialog):
                     cfg.room_name,
                     exc_info=True,
                 )
-            return cfg, status, resolved_report
+            if cfg.mode == "custom_relay" and cfg.peers:
+                self._save_default_relay(cfg.peers[0])
+            return cfg, status, resolved_report, auto_public_rtt_ms
 
-        def _done(result: tuple[LanRoomConfig, LanStatus, ReachabilityReport | None]) -> None:
+        def _done(
+            result: tuple[LanRoomConfig, LanStatus, ReachabilityReport | None, float | None],
+        ) -> None:
             if self._closed:
                 return
-            cfg, status, resolved_report = result
+            cfg, status, resolved_report, auto_public_rtt_ms = result
             self._set_busy(False)
             self._create_btn.set_label(t("lan.create_btn"))
+            if cfg.mode == "custom_relay" and cfg.peers:
+                self._default_relay = cfg.peers[0]
+                self._relay_entry.set_text(cfg.peers[0])
             if resolved_report is not None:
                 self._apply_reachability(resolved_report)
             self._refresh_engine_and_priv_hints()
             self._set_active_room(cfg)
             self._notify_status(True)
             self._enter_active_view(status)
+            if auto_public_rtt_ms is not None:
+                self._show_toast(
+                    t("lan.auto_public_relay_toast", ms=max(1, round(auto_public_rtt_ms)))
+                )
 
         def _err(exc: Exception) -> None:
             if self._closed:
@@ -704,7 +766,20 @@ class LanDialog(Adw.Dialog):
             self._set_busy(False)
             self._create_btn.set_label(t("lan.create_btn"))
             self._refresh_engine_and_priv_hints()
-            self._show_toast(t("lan.start_failed", error=str(exc)))
+            if isinstance(exc, RelayRequiredError):
+                self._advanced_expander.set_expanded(True)
+                select_combo_key(self._mode_combo, self._mode_keys, "custom_relay")
+                self._update_mode_fields()
+                self._relay_entry.grab_focus()
+                self._show_toast(t("lan.relay_required_toast"))
+            elif isinstance(exc, RelayUnreachableError):
+                self._advanced_expander.set_expanded(True)
+                select_combo_key(self._mode_combo, self._mode_keys, "custom_relay")
+                self._update_mode_fields()
+                self._relay_entry.grab_focus()
+                self._show_toast(t("lan.relay_unreachable_toast", error=str(exc)))
+            else:
+                self._show_toast(t("lan.start_failed", error=str(exc)))
 
         run_in_thread(_work, on_done=_done, on_error=_err)
 

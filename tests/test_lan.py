@@ -21,25 +21,37 @@ import pytest
 
 from vitrine.cli import _build_parser
 from vitrine.cli import main as cli_main
+from vitrine.core.config import load_config, update_config
 from vitrine.core.lan import (
+    COMMUNITY_RELAY_DIRECTORY_URL,
+    COMMUNITY_RELAY_SEEDS,
     COMMUNITY_RELAY_URI,
     DEFAULT_LISTEN_PORT,
     INVITE_PREFIX,
     MAX_INVITE_BYTES,
     LanManager,
     LanRoomConfig,
+    RelayRequiredError,
+    RelayUnreachableError,
     _file_has_cap_net_admin,
+    _is_public_ip,
     _toml_str,
     decode_invite,
+    discover_community_relays,
     encode_invite,
     format_setcap_hint,
     generate_room_config,
+    host_endpoints_from_report,
     parse_easytier_node_json,
     parse_easytier_peers_json,
     probe_reachability,
+    probe_relay_latency,
+    probe_relay_reachable,
     render_easytier_toml,
+    select_fastest_public_relay,
     validate_peer_uri,
     validate_secret_entropy,
+    verify_relays_reachable,
 )
 from vitrine.core.paths import resolve_paths
 from vitrine.runners.manager import RuntimeManager
@@ -87,12 +99,17 @@ def test_generate_room_config_entropy_cidr_and_modes() -> None:
     )
     assert cfg_custom.peers == ("tcp://relay.example.net:11010",)
 
-    # community_relay explicitly includes COMMUNITY_RELAY_URI
+    # community_relay no longer injects dead public.easytier.top by default
+    with pytest.raises(RelayRequiredError, match="community_relay"):
+        generate_room_config(mode="community_relay")
+
+    # community_relay with explicit relays validates and preserves them without dead default
     cfg_comm = generate_room_config(
         mode="community_relay",
         relays=["udp://extra.example.net:11011"],
     )
-    assert cfg_comm.peers == (COMMUNITY_RELAY_URI, "udp://extra.example.net:11011")
+    assert cfg_comm.peers == ("udp://extra.example.net:11011",)
+    assert COMMUNITY_RELAY_URI not in cfg_comm.peers
 
 
 # ---------------------------------------------------------------------------
@@ -118,7 +135,11 @@ def test_invite_roundtrip_all_modes() -> None:
             relays=["wss://relay.example.org:443/et", "quic://relay.example.org:11012"],
             room_name="Private VPS",
         ),
-        generate_room_config(mode="community_relay", room_name="Public Relay"),
+        generate_room_config(
+            mode="community_relay",
+            relays=["tcp://community.example.net:11010"],
+            room_name="Public Relay",
+        ),
     ):
         token = encode_invite(cfg)
         assert token.startswith(INVITE_PREFIX)
@@ -477,7 +498,7 @@ def test_probe_reachability_link_local_ipv6_filtered_and_stun_timeout(
     assert report.public_ipv4 is None
     assert report.upnp_available is False
     assert report.can_friend_host is False
-    assert report.recommended_mode == "community_relay"
+    assert report.recommended_mode == "custom_relay"
     assert report.warnings
 
 
@@ -1215,15 +1236,17 @@ def test_cli_lan_invite_file_stdin_usage_and_stop_eperm(
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_auto_room_params_and_generate_auto_mode() -> None:
+def test_resolve_auto_room_params_and_generate_auto_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from vitrine.core.lan import ReachabilityReport, resolve_auto_room_params
 
-    # 1. Direct P2P with global IPv6 + public IPv4 -> friend_host
+    # 1. Direct P2P with global IPv6 + public IPv4 (no UPnP) -> friend_host with listen_port (NOT ephemeral STUN port!)
     rep_direct = ReachabilityReport(
         has_ipv6=True,
         ipv6_addr="2001:db8::10",
         public_ipv4="203.0.113.5",
-        mapped_port=11010,
+        mapped_port=36452,
         nat_type="direct",
         upnp_available=False,
         can_friend_host=True,
@@ -1232,15 +1255,37 @@ def test_resolve_auto_room_params_and_generate_auto_mode() -> None:
     res_direct = resolve_auto_room_params("auto", report=rep_direct, listen_port=11010)
     assert res_direct.mode == "friend_host"
     assert res_direct.fallback_reason == "direct_p2p"
+    assert res_direct.relay_rtt_ms is None
     assert "tcp://[2001:db8::10]:11010" in res_direct.host_endpoints
+    assert "tcp://203.0.113.5:11010" in res_direct.host_endpoints
     assert "udp://203.0.113.5:11010" in res_direct.host_endpoints
+    assert all(":36452" not in ep for ep in res_direct.host_endpoints)
 
     cfg_direct = generate_room_config(mode="auto", reachability=rep_direct, listen_port=11010)
     assert cfg_direct.mode == "friend_host"
     assert COMMUNITY_RELAY_URI not in cfg_direct.peers
     assert "tcp://[2001:db8::10]:11010" in cfg_direct.peers
+    assert "tcp://203.0.113.5:11010" in cfg_direct.peers
+    assert all(":36452" not in ep for ep in cfg_direct.peers)
 
-    # 2. CGNAT / NAT without UPnP -> community_relay fallback
+    # 1b. UPnP available with mapped_port -> uses mapped_port
+    rep_upnp = ReachabilityReport(
+        has_ipv6=False,
+        ipv6_addr=None,
+        public_ipv4="1.2.3.4",
+        mapped_port=22222,
+        nat_type="nat_upnp",
+        upnp_available=True,
+        can_friend_host=True,
+        recommended_mode="friend_host",
+    )
+    eps_upnp = host_endpoints_from_report(rep_upnp, listen_port=11010)
+    assert eps_upnp == ["tcp://1.2.3.4:22222", "udp://1.2.3.4:22222"]
+    res_upnp = resolve_auto_room_params("auto", report=rep_upnp, listen_port=11010)
+    assert res_upnp.mode == "friend_host"
+    assert res_upnp.host_endpoints == ("tcp://1.2.3.4:22222", "udp://1.2.3.4:22222")
+
+    # 2. CGNAT / NAT without UPnP and without relay + allow_public_discovery=False -> RelayRequiredError
     rep_nat = ReachabilityReport(
         has_ipv6=False,
         ipv6_addr=None,
@@ -1249,35 +1294,184 @@ def test_resolve_auto_room_params_and_generate_auto_mode() -> None:
         nat_type="nat",
         upnp_available=False,
         can_friend_host=False,
-        recommended_mode="community_relay",
+        recommended_mode="custom_relay",
     )
-    res_nat = resolve_auto_room_params("auto", report=rep_nat, listen_port=11010)
-    assert res_nat.mode == "community_relay"
-    assert res_nat.fallback_reason == "nat_fallback"
-    assert res_nat.host_endpoints == ()
+    with pytest.raises(RelayRequiredError):
+        resolve_auto_room_params(
+            "auto",
+            report=rep_nat,
+            listen_port=11010,
+            allow_public_discovery=False,
+        )
+    with pytest.raises(RelayRequiredError):
+        generate_room_config(
+            mode="auto",
+            reachability=rep_nat,
+            allow_public_discovery=False,
+        )
 
-    cfg_nat = generate_room_config(mode="auto", reachability=rep_nat)
-    assert cfg_nat.mode == "community_relay"
-    assert COMMUNITY_RELAY_URI in cfg_nat.peers
+    # 2a. CGNAT / NAT without relay + allow_public_discovery=True -> selects fastest public relay
+    monkeypatch.setattr(
+        "vitrine.core.lan.select_fastest_public_relay",
+        lambda **_kw: ("tcp://et.basd1.de:11010", 42.7),
+    )
+    res_pub = resolve_auto_room_params(
+        "auto",
+        report=rep_nat,
+        listen_port=11010,
+        allow_public_discovery=True,
+    )
+    assert res_pub.mode == "community_relay"
+    assert res_pub.fallback_reason == "public_relay"
+    assert res_pub.relays == ("tcp://et.basd1.de:11010",)
+    assert res_pub.relay_rtt_ms == pytest.approx(42.7)
+    assert res_pub.host_endpoints == ()
 
-    # 3. Custom relay passed under mode="auto" -> custom_relay
+    cfg_pub = generate_room_config(mode="auto", reachability=rep_nat, allow_public_discovery=True)
+    assert cfg_pub.mode == "community_relay"
+    assert cfg_pub.peers == ("tcp://et.basd1.de:11010",)
+
+    # 2b. CGNAT / NAT with working default_relay (live local TCP server) -> custom_relay
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        live_port = srv.getsockname()[1]
+        live_uri = f"tcp://127.0.0.1:{live_port}"
+
+        res_nat_live = resolve_auto_room_params(
+            "auto",
+            report=rep_nat,
+            default_relay=live_uri,
+            verify_relays=True,
+            listen_port=11010,
+        )
+        assert res_nat_live.mode == "custom_relay"
+        assert res_nat_live.relays == (live_uri,)
+        assert res_nat_live.host_endpoints == ()
+        assert res_nat_live.relay_rtt_ms is None
+
+        cfg_nat_live = generate_room_config(
+            mode="auto",
+            reachability=rep_nat,
+            default_relay=live_uri,
+            verify_relays=True,
+        )
+        assert cfg_nat_live.mode == "custom_relay"
+        assert cfg_nat_live.peers == (live_uri,)
+
+    # 2c. CGNAT / NAT with dead default_relay (port now closed) -> RelayUnreachableError
+    # (MUST fail closed and NEVER silently leak user-configured relay to a public node)
+    with pytest.raises(RelayUnreachableError):
+        resolve_auto_room_params(
+            "auto",
+            report=rep_nat,
+            default_relay=live_uri,
+            verify_relays=True,
+            relay_timeout=0.3,
+        )
+
+    # 3. Custom relay passed under mode="auto" (with verify_relays=False) -> custom_relay
     res_custom = resolve_auto_room_params(
         "auto",
         relays=["tcp://my-vps.example.net:11010"],
+        verify_relays=False,
     )
     assert res_custom.mode == "custom_relay"
     assert res_custom.fallback_reason == "custom_relay"
+    assert res_custom.relays == ("tcp://my-vps.example.net:11010",)
 
     # 4. Explicit mode passthrough does not trigger fallback_reason
     res_explicit = resolve_auto_room_params("friend_host", report=rep_nat)
     assert res_explicit.mode == "friend_host"
     assert res_explicit.fallback_reason == ""
 
-    # 5. CLI parser accepts --mode auto (default) and --auto-install
+    # 5. CLI parser accepts --mode auto (default), --auto-install, --no-verify-relay, --no-public-relay
     parser = _build_parser()
-    parsed_auto = parser.parse_args(["lan", "create", "--auto-install"])
+    parsed_auto = parser.parse_args(
+        ["lan", "create", "--auto-install", "--no-verify-relay", "--no-public-relay"]
+    )
     assert parsed_auto.mode == "auto"
     assert parsed_auto.auto_install is True
+    assert parsed_auto.no_verify_relay is True
+    assert parsed_auto.no_public_relay is True
+
+
+def test_probe_and_verify_relays_reachable(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Invalid URI rejected
+    ok_bad, reason_bad = probe_relay_reachable("not-a-valid-uri")
+    assert ok_bad is False
+    assert reason_bad
+    with pytest.raises(ValueError, match="scheme"):
+        verify_relays_reachable(["not-a-valid-uri"])
+
+    # 2. Live TCP listener succeeds; closed TCP port fails
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        live_port = srv.getsockname()[1]
+        live_uri = f"tcp://127.0.0.1:{live_port}"
+
+        ok_live, msg_live = probe_relay_reachable(live_uri, timeout=1.0)
+        assert ok_live is True
+        assert msg_live == "ok"
+
+        # Find a closed port by binding and immediately closing
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_sock:
+            closed_sock.bind(("127.0.0.1", 0))
+            dead_port = closed_sock.getsockname()[1]
+        dead_uri = f"tcp://127.0.0.1:{dead_port}"
+
+        ok_dead, reason_dead = probe_relay_reachable(dead_uri, timeout=0.5)
+        assert ok_dead is False
+        assert "failed" in reason_dead.lower() or "refused" in reason_dead.lower()
+
+        # verify_relays_reachable keeps working relay even when mixed with dead one
+        assert verify_relays_reachable([dead_uri, live_uri], timeout=0.5) == [live_uri]
+
+        # All dead -> RelayUnreachableError
+        with pytest.raises(RelayUnreachableError):
+            verify_relays_reachable([dead_uri], timeout=0.5)
+
+    # 3. UDP-based schemes check DNS resolution only (no TCP connect)
+    monkeypatch.setattr(
+        "vitrine.core.lan.socket.getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("198.51.100.1", port))],
+    )
+    ok_udp, msg_udp = probe_relay_reachable("udp://relay.example.net:11010", timeout=0.5)
+    assert ok_udp is True
+    assert msg_udp == "ok"
+    assert verify_relays_reachable(["quic://relay.example.net:11012"], timeout=0.5) == [
+        "quic://relay.example.net:11012"
+    ]
+
+    # 4. DNS failure -> returns False / raises RelayUnreachableError
+    def _dns_fail(*_a: Any, **_kw: Any) -> Any:
+        raise socket.gaierror(-2, "Name or service not known")
+
+    monkeypatch.setattr("vitrine.core.lan.socket.getaddrinfo", _dns_fail)
+    ok_nx, reason_nx = probe_relay_reachable("tcp://dead.invalid:11010", timeout=0.5)
+    assert ok_nx is False
+    assert "DNS" in reason_nx
+    with pytest.raises(RelayUnreachableError, match="DNS"):
+        verify_relays_reachable(["tcp://dead.invalid:11010"], timeout=0.5)
+
+
+def test_lan_manager_start_verify_relays_fail_fast(tmp_path: Path) -> None:
+    paths = resolve_paths(tmp_path / "vitrine-failfast")
+    paths.ensure_dirs()
+    mgr = LanManager(paths)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_sock:
+        closed_sock.bind(("127.0.0.1", 0))
+        dead_port = closed_sock.getsockname()[1]
+
+    cfg = generate_room_config(
+        mode="custom_relay",
+        relays=[f"tcp://127.0.0.1:{dead_port}"],
+    )
+    # verify_relays=True fails BEFORE checking EasyTier binaries or spawning anything
+    with pytest.raises(RelayUnreachableError):
+        mgr.start(cfg, is_host=True, verify_relays=True, relay_timeout=0.3)
 
 
 def test_lan_manager_is_running_fast_no_cli_spawn(
@@ -1496,7 +1690,11 @@ def test_lan_room_store_permissions_symlink_schema_and_dedup(tmp_path: Path) -> 
     assert len(store.list_rooms()) == 1
 
     # 3. Second room sorts ahead by last_used_at desc, touch_last_used reorders
-    cfg2 = generate_room_config(mode="community_relay", room_name="Weekend Squad")
+    cfg2 = generate_room_config(
+        mode="community_relay",
+        relays=["tcp://community.example.net:11010"],
+        room_name="Weekend Squad",
+    )
     saved2 = store.save_room(cfg2, is_host=True)
     assert [r.id for r in store.list_rooms()] == [saved2.id, saved1.id]
 
@@ -1546,7 +1744,11 @@ def test_lan_manager_switch_room_success_and_fail_closed_on_stop_error(
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_rt))
 
     store = LanRoomStore(paths)
-    cfg_a = generate_room_config(mode="community_relay", room_name="Room A")
+    cfg_a = generate_room_config(
+        mode="community_relay",
+        relays=["tcp://community.example.net:11010"],
+        room_name="Room A",
+    )
     cfg_b = generate_room_config(
         mode="custom_relay",
         relays=["tcp://relay.example.org:11010"],
@@ -1677,7 +1879,11 @@ def test_cli_lan_rooms_connect_forget_and_no_save(
     assert host_room.is_host is True
 
     # 3. `lan join --no-save` does not add, `lan join` saves peer room
-    join_cfg = generate_room_config(mode="community_relay", room_name="FriendRoom")
+    join_cfg = generate_room_config(
+        mode="community_relay",
+        relays=["tcp://community.example.net:11010"],
+        room_name="FriendRoom",
+    )
     join_invite = encode_invite(join_cfg)
     assert cli_main(["--root", str(root), "lan", "join", join_invite, "--no-save"]) == 0
     capsys.readouterr()
@@ -1770,3 +1976,450 @@ def test_trusted_system_binary_rejects_path_hijack(
     ww.write_text("#!/bin/sh\n", encoding="utf-8")
     ww.chmod(0o777)
     assert _resolve_trusted_system_binary([str(ww)]) is None
+
+
+def test_cli_lan_create_auto_relay_verification_and_persistence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from vitrine.core.lan import LanStatus, ReachabilityReport
+
+    root = tmp_path / "vitrine-cli-relay"
+    paths = resolve_paths(root)
+    paths.ensure_dirs()
+    xdg_rt = tmp_path / "xdg-rt"
+    xdg_rt.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_rt))
+
+    nat_report = ReachabilityReport(
+        has_ipv6=False,
+        ipv6_addr=None,
+        public_ipv4="198.51.100.20",
+        mapped_port=49152,
+        nat_type="nat",
+        upnp_available=False,
+        can_friend_host=False,
+        recommended_mode="custom_relay",
+    )
+    monkeypatch.setattr("vitrine.cli.probe_reachability", lambda **_kw: nat_report)
+
+    started_cfgs: list[LanRoomConfig] = []
+
+    def _fake_start(self: LanManager, cfg: LanRoomConfig, *, is_host: bool, **kw: Any) -> LanStatus:
+        started_cfgs.append(cfg)
+        return LanStatus(
+            running=True,
+            pid=77777,
+            local_ip=cfg.host_ip,
+            network_name=cfg.network_name,
+            room_name=cfg.room_name,
+            mode=cfg.mode,
+            cidr=cfg.cidr,
+            invite_uri=encode_invite(cfg),
+        )
+
+    monkeypatch.setattr("vitrine.cli.LanManager.start", _fake_start)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        live_uri = f"tcp://127.0.0.1:{srv.getsockname()[1]}"
+
+        # 1. --mode auto --relay <live> succeeds and remembers lan_default_relay
+        rc = cli_main(["--root", str(root), "lan", "create", "--mode", "auto", "--relay", live_uri])
+        assert rc == 0
+        capsys.readouterr()
+        assert load_config(paths).settings.lan_default_relay == live_uri
+        assert started_cfgs[-1].mode == "custom_relay"
+        assert started_cfgs[-1].peers == (live_uri,)
+
+        # 2. Subsequent --mode auto (behind NAT, no --relay) picks up saved lan_default_relay
+        rc2 = cli_main(["--root", str(root), "lan", "create", "--mode", "auto"])
+        assert rc2 == 0
+        capsys.readouterr()
+        assert started_cfgs[-1].peers == (live_uri,)
+
+    # 3. Dead relay fails fast (exit 1) when verification is enabled
+    rc_dead = cli_main(["--root", str(root), "lan", "create", "--mode", "auto", "--relay", live_uri])
+    assert rc_dead == 1
+    assert "No reachable relay" in capsys.readouterr().err
+
+    # 4. --no-verify-relay + --no-save bypasses live check and does NOT overwrite saved relay
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as dead_sock:
+        dead_sock.bind(("127.0.0.1", 0))
+        other_dead_uri = f"tcp://127.0.0.1:{dead_sock.getsockname()[1]}"
+    rc_bypass = cli_main(
+        [
+            "--root",
+            str(root),
+            "lan",
+            "create",
+            "--mode",
+            "auto",
+            "--relay",
+            other_dead_uri,
+            "--no-verify-relay",
+            "--no-save",
+        ]
+    )
+    assert rc_bypass == 0
+    capsys.readouterr()
+    assert load_config(paths).settings.lan_default_relay == live_uri
+
+    # Sanity check: update_config still works
+    update_config(paths, lambda c: setattr(c.settings, "lan_default_relay", ""))
+    assert load_config(paths).settings.lan_default_relay == ""
+
+    # 5. --mode auto behind NAT with empty default_relay -> auto-selects public community relay
+    #    and MUST NOT persist it to lan_default_relay
+    monkeypatch.setattr(
+        "vitrine.core.lan.select_fastest_public_relay",
+        lambda **_kw: ("tcp://et.basd1.de:11010", 63.4),
+    )
+    rc_pub = cli_main(["--root", str(root), "lan", "create", "--mode", "auto"])
+    assert rc_pub == 0
+    out_pub = capsys.readouterr().out
+    assert "mode=community_relay" in out_pub
+    assert "tcp://et.basd1.de:11010" in out_pub
+    assert "~63 ms, E2EE" in out_pub
+    assert started_cfgs[-1].mode == "community_relay"
+    assert started_cfgs[-1].peers == ("tcp://et.basd1.de:11010",)
+    assert load_config(paths).settings.lan_default_relay == ""
+
+    # 6. --mode auto --no-public-relay behind NAT without relay -> fails with exit 1
+    rc_no_pub = cli_main(
+        ["--root", str(root), "lan", "create", "--mode", "auto", "--no-public-relay"]
+    )
+    assert rc_no_pub == 1
+    assert "NAT/CGNAT" in capsys.readouterr().err
+
+    # 7. --mode community_relay without --relay -> auto-selects public node, does NOT overwrite lan_default_relay
+    monkeypatch.setattr(
+        "vitrine.cli.select_fastest_public_relay",
+        lambda **_kw: ("tcp://et1.fuis.top:11010", 29.2),
+    )
+    rc_comm = cli_main(["--root", str(root), "lan", "create", "--mode", "community_relay"])
+    assert rc_comm == 0
+    out_comm = capsys.readouterr().out
+    assert "mode=community_relay" in out_comm
+    assert "tcp://et1.fuis.top:11010" in out_comm
+    assert "~29 ms, E2EE" in out_comm
+    assert started_cfgs[-1].mode == "community_relay"
+    assert started_cfgs[-1].peers == ("tcp://et1.fuis.top:11010",)
+    assert load_config(paths).settings.lan_default_relay == ""
+
+    # 8. --mode community_relay --no-public-relay without --relay -> fails with exit 1
+    rc_comm_no_pub = cli_main(
+        [
+            "--root",
+            str(root),
+            "lan",
+            "create",
+            "--mode",
+            "community_relay",
+            "--no-public-relay",
+        ]
+    )
+    assert rc_comm_no_pub == 1
+    assert "community_relay" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Public Community Relay Discovery, Anti-SSRF & Fastest Selection
+# ---------------------------------------------------------------------------
+
+
+def test_probe_relay_latency_anti_ssrf_and_dns_pinning(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. _is_public_ip rejects all non-public ranges and accepts public IPs
+    for bad_ip in (
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "::1",
+        "::",
+        "fe80::1",
+        "fec0::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "64:ff9b::1.2.3.4",
+        "64:ff9b:1::1",
+        "2002:0102:0304::1",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+    ):
+        assert _is_public_ip(bad_ip) is False, f"Expected non-public: {bad_ip}"
+
+    for good_ip in ("1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"):
+        assert _is_public_ip(good_ip) is True, f"Expected public: {good_ip}"
+
+    # 2. require_public_ip=True rejects non-public IPs AND dual-record DNS rebinding without calling connect()
+    connect_calls: list[Any] = []
+
+    class _RecordingSocket:
+        def __init__(self, family: int, stype: int, proto: int) -> None:
+            self.family = family
+            self.stype = stype
+            self.proto = proto
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def settimeout(self, _t: float) -> None:
+            pass
+
+        def connect(self, sockaddr: Any) -> None:
+            connect_calls.append(sockaddr)
+
+    monkeypatch.setattr("vitrine.core.lan.socket.socket", _RecordingSocket)
+    monkeypatch.setattr(
+        "vitrine.core.lan.socket.create_connection",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("create_connection must not be called")),
+    )
+
+    non_public_cases = [
+        ("tcp://127.0.0.1:11010", [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 11010))]),
+        ("tcp://10.0.0.1:11010", [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 11010))]),
+        ("tcp://192.168.1.1:11010", [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.1", 11010))]),
+        ("tcp://169.254.169.254:11010", [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 11010))]),
+        ("tcp://100.64.0.1:11010", [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.1", 11010))]),
+        ("tcp://[::1]:11010", [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 11010, 0, 0))]),
+        (
+            "tcp://[fec0::1]:11010",
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fec0::1", 11010, 0, 0))],
+        ),
+        (
+            "tcp://[::ffff:127.0.0.1]:11010",
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 11010, 0, 0))],
+        ),
+        # Dual-record DNS rebinding: one public IP + one loopback IP MUST be rejected before connect
+        (
+            "tcp://rebind.example.net:11010",
+            [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 11010)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 11010)),
+            ],
+        ),
+    ]
+    for uri, infos in non_public_cases:
+        monkeypatch.setattr("vitrine.core.lan.socket.getaddrinfo", lambda *_a, _i=infos, **_kw: _i)
+        ok, rtt, reason = probe_relay_latency(uri, timeout=1.0, require_public_ip=True)
+        assert ok is False, f"Should reject {uri}"
+        assert rtt is None
+        assert "non-public" in reason.lower()
+        ok_r, _ = probe_relay_reachable(uri, timeout=1.0, require_public_ip=True)
+        assert ok_r is False
+    assert connect_calls == [], "Must never call socket.connect on rejected non-public/rebind IPs"
+
+    # 3. Verified public IP connects directly to the resolved sockaddr IP (not hostname) and returns RTT ms
+    monkeypatch.setattr(
+        "vitrine.core.lan.socket.getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 11010))],
+    )
+    ok_pub, rtt_pub, msg_pub = probe_relay_latency(
+        "tcp://relay.example.com:11010", timeout=1.0, require_public_ip=True
+    )
+    assert ok_pub is True
+    assert rtt_pub is not None and rtt_pub >= 0.0
+    assert msg_pub == "ok"
+    assert connect_calls == [("93.184.216.34", 11010)]
+
+
+def test_select_fastest_public_relay_seeds_fallback_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert len(COMMUNITY_RELAY_SEEDS) >= 5
+    assert COMMUNITY_RELAY_DIRECTORY_URL.startswith("https://")
+
+    # 1. Picks minimum RTT among seeds without calling discover_community_relays
+    discover_called = False
+
+    def _fail_discover(**_kw: Any) -> list[str]:
+        nonlocal discover_called
+        discover_called = True
+        return []
+
+    monkeypatch.setattr("vitrine.core.lan.discover_community_relays", _fail_discover)
+    latencies = {
+        "tcp://slow.example.net:11010": (True, 180.5, "ok"),
+        "tcp://fast.example.net:11010": (True, 24.3, "ok"),
+        "tcp://dead.example.net:11010": (False, None, "refused"),
+    }
+    seen_require_public: list[bool] = []
+
+    def _fake_probe(
+        uri: str, timeout: float = 2.0, *, require_public_ip: bool = False
+    ) -> tuple[bool, float | None, str]:
+        _ = timeout
+        seen_require_public.append(require_public_ip)
+        return latencies.get(uri, (False, None, "unknown"))
+
+    monkeypatch.setattr("vitrine.core.lan.probe_relay_latency", _fake_probe)
+
+    best_uri, best_rtt = select_fastest_public_relay(
+        [
+            "tcp://slow.example.net:11010",
+            "tcp://fast.example.net:11010",
+            "tcp://dead.example.net:11010",
+        ],
+        include_dynamic=True,
+    )
+    assert best_uri == "tcp://fast.example.net:11010"
+    assert best_rtt == pytest.approx(24.3)
+    assert discover_called is False
+    assert all(seen_require_public)
+
+    # 2. All seeds fail -> falls back to discover_community_relays and excludes already-tried seeds
+    probed_uris: list[str] = []
+
+    def _fake_probe_dyn(
+        uri: str, timeout: float = 2.0, *, require_public_ip: bool = False
+    ) -> tuple[bool, float | None, str]:
+        _ = (timeout, require_public_ip)
+        probed_uris.append(uri)
+        if uri == "tcp://fresh-a.example.net:11010":
+            return (True, 95.0, "ok")
+        if uri == "tcp://fresh-b.example.net:11010":
+            return (True, 41.2, "ok")
+        return (False, None, "timed out")
+
+    monkeypatch.setattr("vitrine.core.lan.probe_relay_latency", _fake_probe_dyn)
+    monkeypatch.setattr(
+        "vitrine.core.lan.discover_community_relays",
+        lambda **_kw: [
+            "tcp://dead-seed.example.net:11010",  # already tried -> must be skipped
+            "tcp://fresh-a.example.net:11010",
+            "tcp://fresh-b.example.net:11010",
+        ],
+    )
+    dyn_uri, dyn_rtt = select_fastest_public_relay(
+        ["tcp://dead-seed.example.net:11010"],
+        include_dynamic=True,
+    )
+    assert dyn_uri == "tcp://fresh-b.example.net:11010"
+    assert dyn_rtt == pytest.approx(41.2)
+    assert probed_uris.count("tcp://dead-seed.example.net:11010") == 1
+
+    # 3. All fail -> RelayUnreachableError
+    monkeypatch.setattr(
+        "vitrine.core.lan.probe_relay_latency",
+        lambda *_a, **_kw: (False, None, "refused"),
+    )
+    monkeypatch.setattr("vitrine.core.lan.discover_community_relays", lambda **_kw: [])
+    with pytest.raises(RelayUnreachableError):
+        select_fastest_public_relay(["tcp://dead-seed.example.net:11010"], include_dynamic=True)
+
+    # 4. Edge cases: empty candidates, malformed candidates, and UDP candidate (rtt_ms=None)
+    with pytest.raises(RelayUnreachableError):
+        select_fastest_public_relay((), include_dynamic=False)
+    with pytest.raises(RelayUnreachableError):
+        select_fastest_public_relay(["not-a-uri", "http://bad.example:80"], include_dynamic=False)
+
+    monkeypatch.setattr(
+        "vitrine.core.lan.probe_relay_latency",
+        lambda *_a, **_kw: (True, None, "ok"),
+    )
+    with pytest.raises(RelayUnreachableError):
+        select_fastest_public_relay(["udp://relay.example.net:11010"], include_dynamic=False)
+
+
+def test_discover_community_relays_filtering_limits_and_ssrf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Rejects non-HTTPS URLs, userinfo, and private-IP directory hosts without connecting
+    def _must_not_connect(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Should not connect for rejected directory URL")
+
+    monkeypatch.setattr("vitrine.core.lan._PinnedHTTPSConnection", _must_not_connect)
+    assert discover_community_relays("http://info.qtet.cn/uptime/status/easytier") == []
+    assert discover_community_relays("https://alice@info.qtet.cn/status") == []
+
+    monkeypatch.setattr(
+        "vitrine.core.lan.socket.getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
+    )
+    assert discover_community_relays("https://internal.example.net/status") == []
+
+    # 2. Extracts valid tcp:// and wss://, rejects http://, malformed ports/queries, trailing '.' on wss://,
+    #    and private literal IPs; enforces max_bytes
+    sample_html = (
+        b"<html><body>"
+        b"http://not-allowed.example.net:80 "
+        b"tcp://127.0.0.1:11010 "
+        b"tcp://10.0.0.5:11010 "
+        b"tcp://192.168.1.20:11010 "
+        b"tcp://[::1]:11010 "
+        b"tcp://host.example:110100 "
+        b"tcp://query.example:11010?foo=bar "
+        b"tcp://node1.example.net:11010 "
+        b"See wss://relay.example:443/ws. "
+        b"tcp://node1.example.net:11010 "  # duplicate
+        b"tcp://93.184.216.34:11010 "
+        b"<!-- tail -->"
+        + b"A" * 1024
+        + b" tcp://after-cap.example.net:11010</body></html>"
+    )
+
+    class _FakeResp:
+        def __init__(self, status: int, data: bytes, headers: dict[str, str] | None = None) -> None:
+            self.status = status
+            self._buf = io.BytesIO(data)
+            self._headers = headers or {}
+
+        def getheader(self, name: str) -> str | None:
+            return self._headers.get(name)
+
+        def read(self, amt: int | None = None) -> bytes:
+            return self._buf.read() if amt is None else self._buf.read(amt)
+
+    class _FakePinnedConn:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def request(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp(200, sample_html)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "vitrine.core.lan.socket.getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    monkeypatch.setattr("vitrine.core.lan._PinnedHTTPSConnection", _FakePinnedConn)
+
+    # With max_bytes=360, tail tcp://after-cap.example.net:11010 is cut off
+    found = discover_community_relays(
+        "https://info.qtet.cn/uptime/status/easytier",
+        max_bytes=360,
+    )
+    assert found == [
+        "tcp://node1.example.net:11010",
+        "wss://relay.example:443/ws",
+        "tcp://93.184.216.34:11010",
+    ]
+
+    # 3. Redirect to http:// fails closed -> []
+    class _RedirectToHttpConn(_FakePinnedConn):
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp(302, b"", {"Location": "http://evil.example.net/relays"})
+
+    monkeypatch.setattr("vitrine.core.lan._PinnedHTTPSConnection", _RedirectToHttpConn)
+    assert discover_community_relays("https://info.qtet.cn/uptime/status/easytier") == []
+
+    # 4. Network / SSL error fails closed -> []
+    class _ErrorConn(_FakePinnedConn):
+        def request(self, *_a: Any, **_kw: Any) -> None:
+            raise OSError("TLS handshake failed")
+
+    monkeypatch.setattr("vitrine.core.lan._PinnedHTTPSConnection", _ErrorConn)
+    assert discover_community_relays("https://info.qtet.cn/uptime/status/easytier") == []
