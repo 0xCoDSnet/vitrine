@@ -35,7 +35,7 @@ from vitrine.core.lan import (
     host_endpoints_from_report,
     probe_reachability,
     resolve_auto_room_params,
-    select_fastest_public_relay,
+    select_best_public_relays,
 )
 from vitrine.core.paths import AppPaths
 from vitrine.i18n import t
@@ -667,6 +667,8 @@ class LanDialog(Adw.Dialog):
 
         def _work() -> tuple[LanRoomConfig, LanStatus, ReachabilityReport | None, float | None]:
             self._ensure_easytier_installed()
+            bins = self.runtime_manager.get_easytier_binaries()
+            core_bin, cli_bin = bins if bins is not None else (None, None)
             resolved_report = cached_report
             should_verify_in_start = False
             auto_public_rtt_ms: float | None = None
@@ -686,6 +688,8 @@ class LanDialog(Adw.Dialog):
                     verify_relays=True,
                     listen_port=listen_port,
                     allow_public_discovery=True,
+                    easytier_core_bin=core_bin,
+                    easytier_cli_bin=cli_bin,
                 )
                 resolved_report = resolution.reachability
                 auto_public_rtt_ms = resolution.relay_rtt_ms
@@ -699,10 +703,14 @@ class LanDialog(Adw.Dialog):
                 )
             elif mode == "community_relay" and not raw_relay:
                 self._set_action_status_async(t("lan.step_selecting_relay"), None)
-                best_uri, auto_public_rtt_ms = select_fastest_public_relay()
+                best_relays = select_best_public_relays(
+                    easytier_core_bin=core_bin,
+                    easytier_cli_bin=cli_bin,
+                )
+                auto_public_rtt_ms = best_relays[0][1]
                 cfg = generate_room_config(
                     mode="community_relay",
-                    relays=[best_uri],
+                    relays=[uri for uri, _ in best_relays],
                     room_name=room_name,
                     listen_port=listen_port,
                 )

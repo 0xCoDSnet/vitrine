@@ -12,6 +12,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import time
 import tomllib
 from pathlib import Path
@@ -23,6 +24,7 @@ from vitrine.cli import _build_parser
 from vitrine.cli import main as cli_main
 from vitrine.core.config import load_config, update_config
 from vitrine.core.lan import (
+    _CLI_JSON_MAX_BYTES,
     COMMUNITY_RELAY_DIRECTORY_URL,
     COMMUNITY_RELAY_SEEDS,
     COMMUNITY_RELAY_URI,
@@ -35,6 +37,9 @@ from vitrine.core.lan import (
     RelayUnreachableError,
     _file_has_cap_net_admin,
     _is_public_ip,
+    _parse_easytier_peer_latencies_by_id,
+    _parse_optional_float,
+    _parse_probe_log_events,
     _toml_str,
     decode_invite,
     discover_community_relays,
@@ -47,7 +52,9 @@ from vitrine.core.lan import (
     probe_reachability,
     probe_relay_latency,
     probe_relay_reachable,
+    probe_relays_with_easytier_handshake,
     render_easytier_toml,
+    select_best_public_relays,
     select_fastest_public_relay,
     validate_peer_uri,
     validate_secret_entropy,
@@ -252,8 +259,9 @@ def test_render_easytier_toml_host_joiner_and_windows() -> None:
     parsed_host = tomllib.loads(host_toml)
     assert parsed_host["ipv4"] == cfg_fh.host_cidr
     assert parsed_host["dhcp"] is False
-    assert "tcp://0.0.0.0:11010" in parsed_host["listeners"]
-    assert "udp://[::]:11010" in parsed_host["listeners"]
+    assert parsed_host["listeners"] == ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
+    assert "tcp://[::]:11010" not in parsed_host["listeners"]
+    assert "udp://[::]:11010" not in parsed_host["listeners"]
     assert "peer" not in parsed_host  # No self-loop in friend_host mode
     assert "rpc_portal" not in parsed_host
     assert "proxy_networks" not in parsed_host
@@ -289,9 +297,22 @@ def test_render_easytier_toml_host_joiner_and_windows() -> None:
     assert [p["uri"] for p in parsed_join["peer"]] == list(cfg_fh.peers)
     assert "rpc_portal" not in parsed_join
 
-    # 3. Windows export: dhcp=true, no ipv4, NO dev_name anywhere, includes peers
+    # 3. Windows export: dhcp=true, no ipv4, NO dev_name anywhere, omits hostname by default
+    win_default_toml = render_easytier_toml(cfg_fh, is_host=False, for_windows=True)
+    parsed_win_default = tomllib.loads(win_default_toml)
+    assert "hostname" not in parsed_win_default
+    assert "ipv4" not in parsed_win_default
+    assert parsed_win_default["dhcp"] is True
+    assert "routes" not in parsed_win_default
+    assert "dev_name" not in parsed_win_default
+    assert "dev_name" not in parsed_win_default["flags"]
+    assert "rpc_portal" not in parsed_win_default
+    assert [p["uri"] for p in parsed_win_default["peer"]] == list(cfg_fh.peers)
+
+    # 3b. Windows export with explicit hostname DOES emit sanitized hostname
     win_toml = render_easytier_toml(cfg_fh, is_host=False, for_windows=True, hostname="win-box")
     parsed_win = tomllib.loads(win_toml)
+    assert parsed_win["hostname"] == "win-box"
     assert "ipv4" not in parsed_win
     assert parsed_win["dhcp"] is True
     assert "routes" not in parsed_win
@@ -1313,26 +1334,44 @@ def test_resolve_auto_room_params_and_generate_auto_mode(
             allow_public_discovery=False,
         )
 
-    # 2a. CGNAT / NAT without relay + allow_public_discovery=True -> selects fastest public relay
+    # 2a. CGNAT / NAT without relay + allow_public_discovery=True -> selects best public relays
+    captured_pub_kwargs: list[dict[str, Any]] = []
+
+    def _fake_select_best_pub(**kw: Any) -> list[tuple[str, float]]:
+        captured_pub_kwargs.append(kw)
+        return [
+            ("tcp://et.basd1.de:11010", 42.7),
+            ("tcp://et1.fuis.top:11010", 88.1),
+        ]
+
     monkeypatch.setattr(
-        "vitrine.core.lan.select_fastest_public_relay",
-        lambda **_kw: ("tcp://et.basd1.de:11010", 42.7),
+        "vitrine.core.lan.select_best_public_relays",
+        _fake_select_best_pub,
     )
+    fake_core = Path("/tmp/fake-easytier-core")
+    fake_cli = Path("/tmp/fake-easytier-cli")
     res_pub = resolve_auto_room_params(
         "auto",
         report=rep_nat,
         listen_port=11010,
         allow_public_discovery=True,
+        easytier_core_bin=fake_core,
+        easytier_cli_bin=fake_cli,
+        max_public_relays=3,
     )
     assert res_pub.mode == "community_relay"
     assert res_pub.fallback_reason == "public_relay"
-    assert res_pub.relays == ("tcp://et.basd1.de:11010",)
+    assert res_pub.relays == ("tcp://et.basd1.de:11010", "tcp://et1.fuis.top:11010")
     assert res_pub.relay_rtt_ms == pytest.approx(42.7)
     assert res_pub.host_endpoints == ()
+    assert captured_pub_kwargs[-1]["easytier_core_bin"] == fake_core
+    assert captured_pub_kwargs[-1]["easytier_cli_bin"] == fake_cli
+    assert captured_pub_kwargs[-1]["max_relays"] == 3
+    assert captured_pub_kwargs[-1]["timeout"] == pytest.approx(3.5)
 
     cfg_pub = generate_room_config(mode="auto", reachability=rep_nat, allow_public_discovery=True)
     assert cfg_pub.mode == "community_relay"
-    assert cfg_pub.peers == ("tcp://et.basd1.de:11010",)
+    assert cfg_pub.peers == ("tcp://et.basd1.de:11010", "tcp://et1.fuis.top:11010")
 
     # 2b. CGNAT / NAT with working default_relay (live local TCP server) -> custom_relay
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
@@ -2074,11 +2113,14 @@ def test_cli_lan_create_auto_relay_verification_and_persistence(
     update_config(paths, lambda c: setattr(c.settings, "lan_default_relay", ""))
     assert load_config(paths).settings.lan_default_relay == ""
 
-    # 5. --mode auto behind NAT with empty default_relay -> auto-selects public community relay
-    #    and MUST NOT persist it to lan_default_relay
+    # 5. --mode auto behind NAT with empty default_relay -> auto-selects public community relays
+    #    and MUST NOT persist them to lan_default_relay
     monkeypatch.setattr(
-        "vitrine.core.lan.select_fastest_public_relay",
-        lambda **_kw: ("tcp://et.basd1.de:11010", 63.4),
+        "vitrine.core.lan.select_best_public_relays",
+        lambda **_kw: [
+            ("tcp://et.basd1.de:11010", 63.4),
+            ("tcp://et1.fuis.top:11010", 112.0),
+        ],
     )
     rc_pub = cli_main(["--root", str(root), "lan", "create", "--mode", "auto"])
     assert rc_pub == 0
@@ -2087,7 +2129,10 @@ def test_cli_lan_create_auto_relay_verification_and_persistence(
     assert "tcp://et.basd1.de:11010" in out_pub
     assert "~63 ms, E2EE" in out_pub
     assert started_cfgs[-1].mode == "community_relay"
-    assert started_cfgs[-1].peers == ("tcp://et.basd1.de:11010",)
+    assert started_cfgs[-1].peers == (
+        "tcp://et.basd1.de:11010",
+        "tcp://et1.fuis.top:11010",
+    )
     assert load_config(paths).settings.lan_default_relay == ""
 
     # 6. --mode auto --no-public-relay behind NAT without relay -> fails with exit 1
@@ -2097,10 +2142,13 @@ def test_cli_lan_create_auto_relay_verification_and_persistence(
     assert rc_no_pub == 1
     assert "NAT/CGNAT" in capsys.readouterr().err
 
-    # 7. --mode community_relay without --relay -> auto-selects public node, does NOT overwrite lan_default_relay
+    # 7. --mode community_relay without --relay -> auto-selects public nodes, does NOT overwrite lan_default_relay
     monkeypatch.setattr(
-        "vitrine.cli.select_fastest_public_relay",
-        lambda **_kw: ("tcp://et1.fuis.top:11010", 29.2),
+        "vitrine.cli.select_best_public_relays",
+        lambda **_kw: [
+            ("tcp://et1.fuis.top:11010", 29.2),
+            ("tcp://et.basd1.de:11010", 54.0),
+        ],
     )
     rc_comm = cli_main(["--root", str(root), "lan", "create", "--mode", "community_relay"])
     assert rc_comm == 0
@@ -2109,7 +2157,10 @@ def test_cli_lan_create_auto_relay_verification_and_persistence(
     assert "tcp://et1.fuis.top:11010" in out_comm
     assert "~29 ms, E2EE" in out_comm
     assert started_cfgs[-1].mode == "community_relay"
-    assert started_cfgs[-1].peers == ("tcp://et1.fuis.top:11010",)
+    assert started_cfgs[-1].peers == (
+        "tcp://et1.fuis.top:11010",
+        "tcp://et.basd1.de:11010",
+    )
     assert load_config(paths).settings.lan_default_relay == ""
 
     # 8. --mode community_relay --no-public-relay without --relay -> fails with exit 1
@@ -2238,6 +2289,7 @@ def test_select_fastest_public_relay_seeds_fallback_and_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert len(COMMUNITY_RELAY_SEEDS) >= 5
+    assert COMMUNITY_RELAY_SEEDS[0] == "tcp://et.basd1.de:11010"
     assert COMMUNITY_RELAY_DIRECTORY_URL.startswith("https://")
 
     # 1. Picks minimum RTT among seeds without calling discover_community_relays
@@ -2426,3 +2478,420 @@ def test_discover_community_relays_filtering_limits_and_ssrf(
 
     monkeypatch.setattr("vitrine.core.lan._PinnedHTTPSConnection", _ErrorConn)
     assert discover_community_relays("https://info.qtet.cn/uptime/status/easytier") == []
+
+
+def test_probe_relays_with_easytier_handshake_live_stubs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime_dir = tmp_path / "xdg_runtime"
+    runtime_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+    spawn_marker = tmp_path / "core_spawned.json"
+    core_bin = tmp_path / "easytier-core"
+    cli_bin = tmp_path / "easytier-cli"
+
+    # Real executable Python stub for easytier-core
+    core_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, signal, stat, sys, time, tomllib\n"
+        "from pathlib import Path\n"
+        f"marker = Path({str(spawn_marker)!r})\n"
+        "cfg_path = None\n"
+        "for i, a in enumerate(sys.argv):\n"
+        "    if a == '-c' and i + 1 < len(sys.argv):\n"
+        "        cfg_path = Path(sys.argv[i + 1])\n"
+        "assert cfg_path is not None\n"
+        "cfg_dir = cfg_path.parent\n"
+        "dir_mode = stat.S_IMODE(os.stat(cfg_dir).st_mode)\n"
+        "cfg_mode = stat.S_IMODE(os.stat(cfg_path).st_mode)\n"
+        "log_mode = stat.S_IMODE(os.stat(cfg_dir / 'probe.log').st_mode)\n"
+        "parsed = tomllib.loads(cfg_path.read_text(encoding='utf-8'))\n"
+        "peers = [p['uri'] for p in parsed.get('peer', [])]\n"
+        "marker.write_text(json.dumps({\n"
+        "    'dir': str(cfg_dir),\n"
+        "    'dir_mode': dir_mode,\n"
+        "    'cfg_mode': cfg_mode,\n"
+        "    'log_mode': log_mode,\n"
+        "    'peers': peers,\n"
+        "    'no_tun': parsed['flags']['no_tun'],\n"
+        "}), encoding='utf-8')\n"
+        "if 'tcp://38.147.105.194:11010' in peers:\n"
+        "    print('2026-12-29T20:14:07.223Z INFO  CORE::INSTANCE::CONNECTION: [peer_conn] new peer connection added '\n"
+        "          'conn_info=PeerConnInfo { my_peer_id: 1, dst_peer_id: 1001, '\n"
+        "          'tunnel_info: Some(TunnelInfo { tunnel_type: \"tcp\", local_addr: Some(Url { url: \"tcp://10.0.0.2:40001\" }), '\n"
+        "          'remote_addr: Some(Url { url: \"tcp://38.147.105.194:11010\" }), '\n"
+        "          'resolved_remote_addr: Some(Url { url: \"tcp://38.147.105.194:11010\" }) }) }', flush=True)\n"
+        "if 'tcp://38.147.105.195:11010' in peers:\n"
+        "    print('2026-12-29T20:14:07.224Z INFO  CORE::INSTANCE::CONNECTION: [peer_conn] new peer connection added '\n"
+        "          'conn_info=PeerConnInfo { my_peer_id: 1, dst_peer_id: 1002, '\n"
+        "          'tunnel_info: Some(TunnelInfo { tunnel_type: \"tcp\", local_addr: Some(Url { url: \"tcp://10.0.0.2:40002\" }), '\n"
+        "          'remote_addr: Some(Url { url: \"tcp://38.147.105.195:11010\" }), '\n"
+        "          'resolved_remote_addr: Some(Url { url: \"tcp://38.147.105.195:11010\" }) }) }', flush=True)\n"
+        "if 'wss://rebind.example.net:11011' in peers:\n"
+        "    print('2026-12-29T20:14:07.225Z INFO  CORE::INSTANCE::CONNECTION: [peer_conn] new peer connection added '\n"
+        "          'conn_info=PeerConnInfo { my_peer_id: 1, dst_peer_id: 1003, '\n"
+        "          'tunnel_info: Some(TunnelInfo { tunnel_type: \"wss\", local_addr: Some(Url { url: \"tcp://10.0.0.2:40003\" }), '\n"
+        "          'remote_addr: Some(Url { url: \"wss://rebind.example.net:11011\" }), '\n"
+        "          'resolved_remote_addr: Some(Url { url: \"wss://127.0.0.1:11011\" }) }) }', flush=True)\n"
+        "if 'tcp://38.147.105.196:11010' in peers:\n"
+        "    print('2026-12-29T20:14:07.226Z INFO  CORE::INSTANCE::CONNECTION: [peer_conn] new peer connection added '\n"
+        "          'conn_info=PeerConnInfo { my_peer_id: 1, dst_peer_id: 1004, '\n"
+        "          'tunnel_info: Some(TunnelInfo { tunnel_type: \"tcp\", local_addr: Some(Url { url: \"tcp://10.0.0.2:40004\" }), '\n"
+        "          'remote_addr: Some(Url { url: \"tcp://38.147.105.196:11010\" }), '\n"
+        "          'resolved_remote_addr: Some(Url { url: \"tcp://38.147.105.196:11010\" }) }) }', flush=True)\n"
+        "    print('2026-12-29T20:14:07.227Z WARN  CORE::INSTANCE::CONNECTION: [peer_conn] peer connection removed '\n"
+        "          'conn_info=PeerConnInfo { my_peer_id: 1, dst_peer_id: 1004, '\n"
+        "          'tunnel_info: Some(TunnelInfo { remote_addr: Some(Url { url: \"tcp://38.147.105.196:11010\" }) }) }', flush=True)\n"
+        "if 'tcp://38.147.105.198:11010' in peers:\n"
+        "    print('2026-12-29T20:14:07.228Z WARN  CORE::INSTANCE::CONNECTION: manual connection failed; '\n"
+        "          'retrying url=tcp://38.147.105.198:11010 error=handshake timeout after 1.989254645s', flush=True)\n"
+        "if 'tcp://38.147.105.199:11010' in peers:\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    time.sleep(10.0)\n"
+        "else:\n"
+        "    time.sleep(10.0)\n",
+        encoding="utf-8",
+    )
+    core_bin.chmod(0o755)
+
+    cli_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "print(json.dumps([\n"
+        "    {'id': '1', 'cost': 'Local', 'lat_ms': '-'},\n"
+        "    {'id': '1001', 'cost': 'p2p', 'lat_ms': '188.73'},\n"
+        "    {'id': '1002', 'cost': 'p2p', 'lat_ms': '41.25'},\n"
+        "    {'id': '1003', 'cost': 'p2p', 'lat_ms': '1.50'},\n"
+        "    {'id': '1004', 'cost': 'p2p', 'lat_ms': '12.00'},\n"
+        "]))\n",
+        encoding="utf-8",
+    )
+    cli_bin.chmod(0o755)
+
+    dns_map = {
+        "good-slow.example.net": "38.147.105.194",
+        "good-fast.example.net": "38.147.105.195",
+        "rebind.example.net": "38.147.105.197",
+        "dropped.example.net": "38.147.105.196",
+        "timeout.example.net": "38.147.105.198",
+        "stubborn.example.net": "38.147.105.199",
+        "private.example.net": "10.0.0.5",
+        "loopback.example.net": "127.0.0.1",
+        "linklocal.example.net": "169.254.1.1",
+    }
+
+    def _fake_getaddrinfo(host: str, port: int, **_kw: Any) -> list[Any]:
+        ip = dns_map.get(host)
+        if not ip:
+            raise socket.gaierror(f"unknown host {host}")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr("vitrine.core.lan.socket.getaddrinfo", _fake_getaddrinfo)
+
+    # 1. Anti-SSRF: all-private candidates MUST return [] without spawning easytier-core
+    res_priv = probe_relays_with_easytier_handshake(
+        [
+            "tcp://private.example.net:11010",
+            "tcp://loopback.example.net:11010",
+            "tcp://linklocal.example.net:11010",
+        ],
+        easytier_core_bin=core_bin,
+        easytier_cli_bin=cli_bin,
+        timeout=2.0,
+        require_public_ip=True,
+    )
+    assert res_priv == []
+    assert not spawn_marker.exists()
+
+    # 2. Mixed candidates: filters handshake-timeout, dropped, private DNS, and DNS-rebinding;
+    #    pins tcp:// hostnames to verified public IPs in probe.toml while returning original URIs.
+    res = probe_relays_with_easytier_handshake(
+        [
+            "tcp://private.example.net:11010",
+            "tcp://good-slow.example.net:11010",
+            "tcp://timeout.example.net:11010",
+            "tcp://good-fast.example.net:11010",
+            "wss://rebind.example.net:11011",
+            "tcp://dropped.example.net:11010",
+        ],
+        easytier_core_bin=core_bin,
+        easytier_cli_bin=cli_bin,
+        timeout=3.0,
+        max_results=3,
+        require_public_ip=True,
+    )
+    assert res == [
+        ("tcp://good-fast.example.net:11010", pytest.approx(41.25)),
+        ("tcp://good-slow.example.net:11010", pytest.approx(188.73)),
+    ]
+
+    info = json.loads(spawn_marker.read_text(encoding="utf-8"))
+    assert info["dir_mode"] == 0o700
+    assert info["cfg_mode"] == 0o600
+    assert info["log_mode"] == 0o600
+    assert info["no_tun"] is True
+    assert "tcp://private.example.net:11010" not in info["peers"]
+    # TCP hostnames MUST be IP-pinned in probe.toml; WSS preserves hostname for SNI
+    assert "tcp://38.147.105.194:11010" in info["peers"]
+    assert "tcp://good-slow.example.net:11010" not in info["peers"]
+    assert "tcp://38.147.105.195:11010" in info["peers"]
+    assert "tcp://good-fast.example.net:11010" not in info["peers"]
+    assert "wss://rebind.example.net:11011" in info["peers"]
+    # Temp probe dir must be deleted in finally
+    assert not Path(info["dir"]).exists()
+    assert list(runtime_dir.glob("vitrine-lan-probe-*")) == []
+
+    # 3. max_results cap is honored
+    res_capped = probe_relays_with_easytier_handshake(
+        ["tcp://good-slow.example.net:11010", "tcp://good-fast.example.net:11010"],
+        easytier_core_bin=core_bin,
+        easytier_cli_bin=cli_bin,
+        timeout=3.0,
+        max_results=1,
+        require_public_ip=True,
+    )
+    assert res_capped == [("tcp://good-fast.example.net:11010", pytest.approx(41.25))]
+
+    # 4. Stubborn process ignoring SIGTERM is killed and temp dir is still cleaned up
+    spawn_marker.unlink()
+    res_stubborn = probe_relays_with_easytier_handshake(
+        ["tcp://stubborn.example.net:11010"],
+        easytier_core_bin=core_bin,
+        easytier_cli_bin=cli_bin,
+        timeout=0.3,
+        max_results=3,
+        require_public_ip=True,
+    )
+    assert res_stubborn == []
+    stubborn_info = json.loads(spawn_marker.read_text(encoding="utf-8"))
+    assert not Path(stubborn_info["dir"]).exists()
+    assert list(runtime_dir.glob("vitrine-lan-probe-*")) == []
+
+
+def test_select_best_public_relays_handshake_and_dynamic_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_core = tmp_path / "easytier-core"
+    fake_cli = tmp_path / "easytier-cli"
+    calls: list[list[str]] = []
+
+    def _fake_handshake(
+        candidates: Any,
+        *,
+        easytier_core_bin: Path,
+        easytier_cli_bin: Path,
+        timeout: float = 4.0,
+        max_results: int = 3,
+        require_public_ip: bool = True,
+    ) -> list[tuple[str, float]]:
+        _ = (timeout, max_results)
+        assert easytier_core_bin == fake_core
+        assert easytier_cli_bin == fake_cli
+        assert require_public_ip is True
+        cands = list(candidates)
+        calls.append(cands)
+        if "tcp://seed-ok.example.net:11010" in cands:
+            return [("tcp://seed-ok.example.net:11010", 120.0)]
+        return [
+            ("tcp://dyn-fast.example.net:11010", 45.0),
+            ("tcp://dyn-med.example.net:11010", 90.0),
+            ("tcp://dyn-slow.example.net:11010", 210.0),
+        ]
+
+    monkeypatch.setattr(
+        "vitrine.core.lan.probe_relays_with_easytier_handshake",
+        _fake_handshake,
+    )
+    monkeypatch.setattr(
+        "vitrine.core.lan.discover_community_relays",
+        lambda **_kw: [
+            "tcp://seed-ok.example.net:11010",  # already tried -> excluded
+            "tcp://dyn-fast.example.net:11010",
+            "tcp://dyn-med.example.net:11010",
+            "tcp://dyn-slow.example.net:11010",
+        ],
+    )
+
+    # Only 1 seed passed (< 2 target_min) -> discovers dynamic extras, merges, sorts, caps to 3
+    selected = select_best_public_relays(
+        ["tcp://seed-ok.example.net:11010", "tcp://seed-dead.example.net:11010"],
+        include_dynamic=True,
+        max_relays=3,
+        easytier_core_bin=fake_core,
+        easytier_cli_bin=fake_cli,
+    )
+    assert selected == [
+        ("tcp://dyn-fast.example.net:11010", pytest.approx(45.0)),
+        ("tcp://dyn-med.example.net:11010", pytest.approx(90.0)),
+        ("tcp://seed-ok.example.net:11010", pytest.approx(120.0)),
+    ]
+    assert len(calls) == 2
+    assert "tcp://seed-ok.example.net:11010" not in calls[1]
+
+    # When handshake returns empty for both seeds and dynamic -> RelayUnreachableError
+    monkeypatch.setattr(
+        "vitrine.core.lan.probe_relays_with_easytier_handshake",
+        lambda *_a, **_kw: [],
+    )
+    with pytest.raises(RelayUnreachableError):
+        select_best_public_relays(
+            ["tcp://seed-dead.example.net:11010"],
+            include_dynamic=True,
+            easytier_core_bin=fake_core,
+            easytier_cli_bin=fake_cli,
+        )
+
+    # Without binaries -> preserves backward-compatible probe_relay_latency path
+    monkeypatch.setattr(
+        "vitrine.core.lan.probe_relay_latency",
+        lambda uri, _t=2.0, *, require_public_ip=False: (
+            (True, 50.0, "ok")
+            if require_public_ip and "a.example" in uri
+            else (True, 20.0, "ok")
+            if require_public_ip and "b.example" in uri
+            else (False, None, "refused")
+        ),
+    )
+    legacy_res = select_best_public_relays(
+        ["tcp://a.example.net:11010", "tcp://b.example.net:11010"],
+        include_dynamic=False,
+        max_relays=2,
+    )
+    assert legacy_res == [
+        ("tcp://b.example.net:11010", pytest.approx(20.0)),
+        ("tcp://a.example.net:11010", pytest.approx(50.0)),
+    ]
+
+
+def test_parse_probe_log_events_redos_linear_time() -> None:
+    """Pathological repeated 'manual connection failed ' must parse in linear time (no ReDoS)."""
+    payload = (
+        "2026-12-29T20:14:07.223Z WARN  CORE::INSTANCE::CONNECTION: "
+        + "manual connection failed " * 3000
+    )
+    candidates = frozenset({"tcp://38.147.105.194:11010"})
+    t0 = time.perf_counter()
+    active, failed, rejected = _parse_probe_log_events(
+        payload,
+        candidates,
+        require_public_ip=True,
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.2
+    assert active == {}
+    assert failed == set()
+    assert rejected == set()
+
+
+def test_parse_probe_log_events_rejects_unanchored_spoofing() -> None:
+    """Non-CORE::INSTANCE::CONNECTION lines must not spoof connect/remove/fail events."""
+    candidates = frozenset(
+        {"tcp://38.147.105.194:11010", "tcp://38.147.105.195:11010"}
+    )
+    log_text = (
+        # Legitimate connect for .194
+        "2026-12-29T20:14:07.223Z INFO  CORE::INSTANCE::CONNECTION: "
+        "[peer_conn] new peer connection added conn_info=PeerConnInfo { "
+        "my_peer_id: 1, dst_peer_id: 1001, tunnel_info: Some(TunnelInfo { "
+        'remote_addr: Some(Url { url: "tcp://38.147.105.194:11010" }), '
+        'resolved_remote_addr: Some(Url { url: "tcp://38.147.105.194:11010" }) }) }\n'
+        # Spoofed removal from another subsystem
+        "2026-12-29T20:14:07.224Z INFO  CORE::PEER::HOSTNAME: "
+        "[peer_conn] peer connection removed conn_info=PeerConnInfo { "
+        "dst_peer_id: 1001, tunnel_info: Some(TunnelInfo { "
+        'remote_addr: Some(Url { url: "tcp://38.147.105.194:11010" }) }) }\n'
+        # Spoofed manual failure without structured prefix
+        "INFO arbitrary line manual connection failed url=tcp://38.147.105.195:11010\n"
+        # Spoofed connect from unanchored line
+        "INFO new peer connection added conn_info=PeerConnInfo { "
+        "dst_peer_id: 2002, tunnel_info: Some(TunnelInfo { "
+        'remote_addr: Some(Url { url: "tcp://38.147.105.195:11010" }), '
+        'resolved_remote_addr: Some(Url { url: "tcp://38.147.105.195:11010" }) }) }'
+    )
+    active, failed, rejected = _parse_probe_log_events(
+        log_text,
+        candidates,
+        require_public_ip=True,
+    )
+    assert active == {"tcp://38.147.105.194:11010": "1001"}
+    assert failed == set()
+    assert rejected == set()
+
+
+def test_parse_probe_log_events_fail_closed_missing_resolved_remote_addr() -> None:
+    """When require_public_ip=True and resolved_remote_addr is absent, only literal public IPs pass."""
+    candidates = frozenset(
+        {
+            "wss://evil.example:11011",
+            "tcp://evil.example:11010",
+            "tcp://38.147.105.194:11010",
+            "tcp://127.0.0.1:11010",
+        }
+    )
+    log_text = (
+        "2026-12-29T20:14:07.223Z INFO  CORE::INSTANCE::CONNECTION: "
+        "[peer_conn] new peer connection added conn_info=PeerConnInfo { "
+        "dst_peer_id: 1001, tunnel_info: Some(TunnelInfo { "
+        'remote_addr: Some(Url { url: "wss://evil.example:11011" }) }) }\n'
+        "2026-12-29T20:14:07.224Z INFO  CORE::INSTANCE::CONNECTION: "
+        "[peer_conn] new peer connection added conn_info=PeerConnInfo { "
+        "dst_peer_id: 1002, tunnel_info: Some(TunnelInfo { "
+        'remote_addr: Some(Url { url: "tcp://evil.example:11010" }) }) }\n'
+        "2026-12-29T20:14:07.225Z INFO  CORE::INSTANCE::CONNECTION: "
+        "[peer_conn] new peer connection added conn_info=PeerConnInfo { "
+        "dst_peer_id: 1003, tunnel_info: Some(TunnelInfo { "
+        'remote_addr: Some(Url { url: "tcp://38.147.105.194:11010" }) }) }\n'
+        "2026-12-29T20:14:07.226Z INFO  CORE::INSTANCE::CONNECTION: "
+        "[peer_conn] new peer connection added conn_info=PeerConnInfo { "
+        "dst_peer_id: 1004, tunnel_info: Some(TunnelInfo { "
+        'remote_addr: Some(Url { url: "tcp://127.0.0.1:11010" }) }) }'
+    )
+    active, failed, rejected = _parse_probe_log_events(
+        log_text,
+        candidates,
+        require_public_ip=True,
+    )
+    assert active == {"tcp://38.147.105.194:11010": "1003"}
+    assert failed == set()
+    assert rejected == {
+        "wss://evil.example:11011",
+        "tcp://evil.example:11010",
+        "tcp://127.0.0.1:11010",
+    }
+
+
+def test_parse_easytier_peer_latencies_by_id_security_bounds() -> None:
+    """Reject negative RTTs, handle OverflowError on huge ints, and cap CLI JSON size."""
+    assert _parse_optional_float(10**400) is None
+
+    payload = json.dumps(
+        [
+            {"id": "1", "cost": "Local", "lat_ms": "-"},
+            {"id": "1001", "cost": "p2p", "lat_ms": -42.5},
+            {"id": "1002", "cost": "p2p", "lat_ms": 10**400},
+            {"id": "1003", "cost": "p2p", "lat_ms": "18.25"},
+            {"id": "1004", "cost": "p2p", "lat_ms": 0.0},
+        ]
+    )
+    parsed = _parse_easytier_peer_latencies_by_id(payload)
+    assert parsed == {
+        "1001": None,
+        "1002": None,
+        "1003": pytest.approx(18.25),
+        "1004": pytest.approx(0.0),
+    }
+
+    # parse_easytier_peers_json also survives huge ints without OverflowError
+    peers = parse_easytier_peers_json(payload)
+    assert len(peers) == 5
+    assert peers[2].lat_ms is None
+
+    # Oversized CLI JSON payload returns {}
+    oversized = "[" + (" " * _CLI_JSON_MAX_BYTES) + "]"
+    assert _parse_easytier_peer_latencies_by_id(oversized) == {}
+    assert parse_easytier_peers_json(oversized) == []
+
+
