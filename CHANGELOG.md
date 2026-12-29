@@ -4,6 +4,24 @@ All notable changes to Vitrine are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- **EasyTier P2P Virtual LAN (`vitrine.core.lan`, `vitrine.ui.lan_dialog`)**:
+  - Saved LAN rooms (`0600` `lan_rooms.json`) with 1-click switching (enforcing a single active room at a time).
+  - Auto mode probing connectivity for direct P2P or E2EE relay, alongside manual *Friend-Host*, *Own VPS*, and *Community Fallback* options.
+  - `vitrine-lan://v1/...` invite URI codec and Windows `easytier-gui` `.toml` config export.
+  - 1-click `CAP_NET_ADMIN` capability setup via `pkexec setcap`, `vitrine lan` CLI commands, and `LanDialog` GTK4 UI.
+- **Safe automatic updates & 1-click setup (`vitrine.core.updater`)**:
+  - `vitrine update` CLI and Preferences update controls with fail-closed SHA-256 verification, Python AST/`__version__` validation, and atomic swap with rollback for user-space installs.
+  - Automatic background updates for idle runtimes (Wine, DXVK, VKD3D-Proton, EasyTier) and a 1-click Wine + DXVK setup banner.
+
+### Security
+
+- **Runtime Manager hardening (`vitrine.runners.manager`)**:
+  - Safe bounded `.zip` extraction, fail-closed SHA-256 verification for EasyTier downloads, strict GitHub HTTPS host/redirect allowlist, and prerelease filtering.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

@@ -41,6 +41,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.2.0" date="2026-12-29">
+      <description>
+        <p>Added EasyTier P2P Virtual LAN rooms with Windows .toml export, safe automatic updates with fail-closed SHA-256 verification and atomic rollback, 1-click Wine and DXVK setup, and Runtime Manager hardening.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-27">
       <description>
         <p>Initial release with isolated Wine prefixes, guided installer wizard, DXVK/VKD3D-Proton runtime management, and CLI support.</p>

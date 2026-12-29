@@ -27,6 +27,8 @@ Vitrine keeps Windows games on Linux simple and inspectable:
 - **Transparent prefixes**: One plain `games.json` index and one isolated `drive_c` directory per game, with Wine's home-folder symlinks (`Documents`, `Desktop`, `Downloads`, etc.) replaced by local prefix directories.
 - **One-flow installer wizard**: Open any `.exe` or `.msi` directly with `vitrine setup.exe`. Vitrine initializes a Win64 prefix, runs the installer (with an optional Wine virtual desktop), snapshots new files, parses `.lnk` shortcuts, extracts PE icons, and ranks the launch candidate.
 - **Controls right on screen**: Switch window mode (`windowed`, `virtual_desktop`, `fullscreen`), resolution, renderer (`dxvk`, `opengl`, `wined3d`), VKD3D-Proton, Wayland/XWayland driver, VSync, DXVK HUD, and FPS cap (`dxvk.maxFrameRate` / `d3d9.maxFrameRate` / `dxgi.maxFrameRate`) per game without hunting through Wine registry keys.
+- **One-click setup & automatic updates**: Click **Set Up Automatically** to install Wine + DXVK in one step. Vitrine checks GitHub Releases automatically, silently updates idle runtimes, and updates user-space installs in one click with fail-closed SHA-256 verification, Python AST validation, and atomic rollback.
+- **Built-in P2P Virtual LAN (EasyTier)**: Play classic LAN games with friends over an encrypted virtual subnet (`100.120.x.0/24`). EasyTier downloads automatically on first use, **Auto** mode picks direct P2P or E2EE relay automatically (with *Friend-Host*, *Own VPS*, and *Community Fallback* in collapsed Advanced Settings), **My Rooms** lets you switch saved rooms in 1 click (1 active room at a time), and 1-click `CAP_NET_ADMIN` setup removes password prompts. Includes `.toml` export for friends on Windows using EasyTier GUI.
 - **Zero pip runtime dependencies**: Uses only the Python 3.11+ standard library and your distribution's native PyGObject (`GTK4` + `Libadwaita`) packages.
 
 Use Vitrine when you want a fast, native GTK4 launcher for standalone Windows installers and GOG/offline builds without heavy client frameworks or opaque databases.
@@ -45,15 +47,15 @@ Download the package for your distribution from [GitHub Releases](https://github
 
 - **Fedora / RHEL**:
   ```bash
-  sudo dnf install ./vitrine-0.1.0-1.noarch.rpm
+  sudo dnf install ./vitrine-0.2.0-1.noarch.rpm
   ```
 - **Debian / Ubuntu**:
   ```bash
-  sudo apt install ./vitrine_0.1.0_all.deb
+  sudo apt install ./vitrine_0.2.0_all.deb
   ```
 - **Arch Linux**:
   ```bash
-  sudo pacman -U ./vitrine-0.1.0-1-any.pkg.tar.zst
+  sudo pacman -U ./vitrine-0.2.0-1-any.pkg.tar.zst
   ```
 
 ### User-Space Installer (No `sudo` Required)
@@ -64,7 +66,7 @@ Install system GTK4 bindings once (if not already installed):
 - Ubuntu / Debian: `sudo apt install python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`
 - Arch Linux: `sudo pacman -S python python-gobject gtk4 libadwaita`
 
-Then run the user-space installer from a release tarball (`vitrine-0.1.0-linux-portable.tar.gz`) or git checkout:
+Then run the user-space installer from a release tarball (`vitrine-0.2.0-linux-portable.tar.gz`) or git checkout:
 
 ```bash
 ./packaging/install.sh
@@ -103,9 +105,36 @@ vitrine [OPTIONS] [COMMAND]
 | `vitrine run <game_id>` | Launch a configured game by ID |
 | `vitrine stop <game_id>` | Stop a running game prefix cleanly via `wineserver -k` / fallback signals |
 | `vitrine list` | List configured games with prefix running state |
+| `vitrine lan install [--tag TAG]` | Download, verify SHA-256, and install EasyTier |
+| `vitrine lan create [FLAGS]` | Host a P2P LAN room (`--mode auto\|friend_host\|custom_relay\|community_relay`, `--auto-install`, `--relay URI`, `--name`, `--export-toml PATH`, `--no-save`) |
+| `vitrine lan join <invite_uri> \| --invite-file PATH` | Join a room from a `vitrine-lan://v1/...` invite code (or file / `-` stdin; auto-saves unless `--no-save`) |
+| `vitrine lan rooms [--json]` | List saved LAN rooms (`lan_rooms.json`) |
+| `vitrine lan connect <room_id> [--auto-install]` | Connect or switch in 1 step to a saved LAN room (fail-closed stop of active room first) |
+| `vitrine lan forget <room_id>` | Remove a saved LAN room |
+| `vitrine lan export-toml <uri> \| --invite-file PATH [-o PATH]` | Export a Windows EasyTier GUI `.toml` config from an invite |
+| `vitrine lan status [--json]` | Show active LAN IP, route type (`Local`/`P2P`/`Relay`), and peer RTT |
+| `vitrine lan stop` | Stop the active LAN daemon and remove temporary `0600` runtime files |
+| `vitrine update [--check\|--apply] [--runtimes-only] [--json]` | Check for or apply Vitrine and runtime updates (fail-closed SHA-256 + atomic rollback) |
 | `--root PATH` | Use a portable root directory (overrides `VITRINE_ROOT` and XDG paths) |
 | `--check-ui` | Verify GTK4 and Libadwaita bindings and exit |
-| `--version` | Print `vitrine 0.1.0` and exit |
+| `--version` | Print `vitrine 0.2.0` and exit |
+
+## Automatic Updates & 1-Click Setup
+
+- **1-Click Gaming Setup**: When no Wine runner is installed, Vitrine displays a banner with **Set Up Automatically** that downloads and activates the latest Wine-Staging and DXVK builds automatically.
+- **Automatic App & Runtime Updates**: Enabled by default in **Preferences → Updates** (or run `vitrine update --apply` in CLI).
+  - **User-space installs** (`./packaging/install.sh`): Updates download, verify SHA-256 (fail-closed), parse every `.py` file via AST + verify `__version__`, swap atomically with full rollback on error, and offer a **Restart Vitrine** button (aborting safely if an elevated LAN session cannot stop).
+  - **System packages** (`.deb`/`.rpm`/`.pkg.tar.zst`): Downloads and SHA-256-verifies the matching package and copies the install command (`sudo dnf/apt/pacman ...`) to the clipboard.
+  - **Idle runtimes**: Installed Wine, DXVK, VKD3D-Proton, and EasyTier builds update automatically only when no game or LAN session is using them.
+
+## P2P Virtual LAN (EasyTier)
+
+Open **Virtual LAN (P2P)** from the headerbar (or use `vitrine lan ...`) to play LAN-capable games with friends:
+
+- **Zero-barrier Auto Mode**: EasyTier downloads automatically on first room creation or join. The default **Auto** mode probes IPv6/STUN/UPnP and picks direct P2P (*Friend-Host*) when reachable or falls back to an E2EE relay behind CGNAT. Manual modes (*Friend-Host*, *Own VPS / Relay*, *Community Fallback*), custom ports, and reachability diagnostics live inside collapsed **Advanced Settings**.
+- **My Rooms (1-click switching)**: Created and joined rooms are saved locally in `0600` `lan_rooms.json`. Switch between saved rooms with one click (only one room stays active at a time so Wine UDP broadcasts never conflict), copy invites, export Windows `.toml`, or remove rooms.
+- **Windows friends**: Click **Save .toml for Windows (EasyTier GUI)** (or run `vitrine lan export-toml`) and send the file to friends on Windows — they import it in EasyTier GUI, click Start, and join your Virtual IP in-game.
+- **Security model**: EasyTier archives require fail-closed SHA-256 verification. Room configs are written atomically with `0600` permissions in a `0700` runtime directory, secrets never appear on process command lines, and temporary files are removed when the session stops. Click **Enable passwordless start (1 click)** in LAN or Runtime Manager to grant `CAP_NET_ADMIN` once via `pkexec setcap` (with fallback to `pkexec`).
 
 ## Directory Layout
 
@@ -114,17 +143,19 @@ By default Vitrine follows the XDG Base Directory specification. Passing `--root
 | Purpose | Standard XDG Path | Portable Mode (`--root <dir>`) |
 | :--- | :--- | :--- |
 | Library index | `~/.config/vitrine/games.json` | `<dir>/config/games.json` |
+| Saved LAN rooms (`0600`) | `~/.config/vitrine/lan_rooms.json` | `<dir>/config/lan_rooms.json` |
 | Per-game DXVK config | `~/.config/vitrine/dxvk/<id>.conf` | `<dir>/config/dxvk/<id>.conf` |
 | Wine prefixes | `~/.local/share/vitrine/prefixes/<id>/` | `<dir>/prefixes/<id>/` |
-| Downloaded runtimes | `~/.local/share/vitrine/runtimes/{wine,dxvk,vkd3d}/` | `<dir>/runtimes/{wine,dxvk,vkd3d}/` |
+| Downloaded runtimes | `~/.local/share/vitrine/runtimes/{wine,dxvk,vkd3d,easytier}/` | `<dir>/runtimes/{wine,dxvk,vkd3d,easytier}/` |
 | Extracted icons | `~/.local/share/vitrine/icons/` | `<dir>/icons/` |
 | Launch logs | `~/.local/state/vitrine/logs/` | `<dir>/logs/` |
 | Download cache | `~/.cache/vitrine/` | `<dir>/cache/` |
 
 ## Roadmap
 
-- **v0.1** (current): Managed `Kron4ek/Wine-Builds` & system Wine runners, DXVK / VKD3D-Proton runtime manager, guided `.exe`/`.msi` installer wizard, isolated prefixes, per-game display and frame-cap controls, CLI, `.deb`/`.rpm`/`.pkg.tar.zst` packages.
-- **v0.2** (planned): `umu-run` + GE-Proton runner backend (`UmuProtonRunner`), Flatpak packaging, and controller / GameMode integration.
+- **v0.1**: Managed `Kron4ek/Wine-Builds` & system Wine runners, DXVK / VKD3D-Proton runtime manager, guided `.exe`/`.msi` installer wizard, isolated prefixes, per-game display and frame-cap controls, CLI, `.deb`/`.rpm`/`.pkg.tar.zst` packages.
+- **v0.2** (current): EasyTier P2P Virtual LAN (saved rooms, Auto mode, Windows `.toml` export, 1-click `CAP_NET_ADMIN`), safe automatic updates (fail-closed SHA-256 + atomic rollback), 1-click Wine + DXVK setup, and Runtime Manager hardening.
+- **v0.3** (planned): `umu-run` + GE-Proton runner backend (`UmuProtonRunner`), Flatpak packaging, and controller / GameMode integration.
 
 ## License
 
