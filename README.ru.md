@@ -47,15 +47,15 @@ Vitrine подойдёт тем, кому нужен лёгкий нативны
 
 - **Fedora / RHEL**:
   ```bash
-  sudo dnf install ./vitrine-0.2.0-1.noarch.rpm
+  sudo dnf install ./vitrine-0.2.1-1.noarch.rpm
   ```
 - **Debian / Ubuntu**:
   ```bash
-  sudo apt install ./vitrine_0.2.0_all.deb
+  sudo apt install ./vitrine_0.2.1_all.deb
   ```
 - **Arch Linux**:
   ```bash
-  sudo pacman -U ./vitrine-0.2.0-1-any.pkg.tar.zst
+  sudo pacman -U ./vitrine-0.2.1-1-any.pkg.tar.zst
   ```
 
 ### Пользовательская установка (без `sudo`)
@@ -66,7 +66,7 @@ Vitrine подойдёт тем, кому нужен лёгкий нативны
 - Ubuntu / Debian: `sudo apt install python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`
 - Arch Linux: `sudo pacman -S python python-gobject gtk4 libadwaita`
 
-Затем запустите установщик из архива `vitrine-0.2.0-linux-portable.tar.gz` или локального клона репозитория:
+Затем запустите установщик из архива `vitrine-0.2.1-linux-portable.tar.gz` или локального клона репозитория:
 
 ```bash
 ./packaging/install.sh
@@ -106,7 +106,7 @@ vitrine [ОПЦИИ] [КОМАНДА]
 | `vitrine stop <game_id>` | Корректно остановить префикс игры (`wineserver -k` и резервные сигналы) |
 | `vitrine list` | Вывести список игр и состояние их префиксов |
 | `vitrine lan install [--tag TAG]` | Скачать, проверить SHA-256 и установить EasyTier |
-| `vitrine lan create [ФЛАГИ]` | Создать LAN-комнату (`--mode auto\|friend_host\|custom_relay\|community_relay`, `--auto-install`, `--relay URI`, `--name`, `--export-toml PATH`, `--no-save`) |
+| `vitrine lan create [ФЛАГИ]` | Создать LAN-комнату (`--mode auto\|friend_host\|custom_relay\|community_relay`, `--auto-install`, `--relay URI`, `--no-public-relay`, `--name`, `--export-toml PATH`, `--no-save`) |
 | `vitrine lan join <invite_uri> \| --invite-file PATH` | Подключиться к комнате по коду `vitrine-lan://v1/...` (или из файла / `-` stdin; сохраняется автоматически без `--no-save`) |
 | `vitrine lan rooms [--json]` | Список сохранённых LAN-комнат (`lan_rooms.json`) |
 | `vitrine lan connect <room_id> [--auto-install]` | Подключиться или переключиться на сохранённую LAN-комнату (fail-closed остановка текущей) |
@@ -117,7 +117,7 @@ vitrine [ОПЦИИ] [КОМАНДА]
 | `vitrine update [--check\|--apply] [--runtimes-only] [--json]` | Проверить или применить обновления Vitrine и рантаймов (SHA-256 + атомарный откат) |
 | `--root PATH` | Использовать портативный каталог (переопределяет `VITRINE_ROOT` и XDG) |
 | `--check-ui` | Проверить доступность GTK4 и Libadwaita и выйти |
-| `--version` | Вывести `vitrine 0.2.0` и выйти |
+| `--version` | Вывести `vitrine 0.2.1` и выйти |
 
 ## Автообновления и автонастройка в 1 клик
 
@@ -131,7 +131,7 @@ vitrine [ОПЦИИ] [КОМАНДА]
 
 Откройте **Виртуальная LAN (P2P)** в заголовке окна (или воспользуйтесь `vitrine lan ...`), чтобы играть с друзьями по локальной сети:
 
-- **Режим «Авто» без лишних барьеров**: EasyTier скачивается автоматически при первом создании или входе в комнату. Режим **Авто** по умолчанию проверяет IPv6/STUN/UPnP и выбирает прямой P2P (*Friend-Host*) при доступности либо зашифрованный ретранслятор за CGNAT. Ручной выбор режима (*Friend-Host*, *Свой VPS / узел*, *Запасной узел сообщества*), порт и диагностика сети скрыты в свёрнутом разделе **Дополнительные настройки**.
+- **Режим «Авто» без лишних барьеров**: EasyTier скачивается автоматически при первом создании или входе в комнату. Режим **Авто** по умолчанию проверяет IPv6/STUN/UPnP и выбирает прямой P2P (*Friend-Host*) при доступности, ваш сохранённый ретранслятор либо автоматически подбирает самый быстрый живой публичный E2EE-узел сообщества за NAT/CGNAT (с анти-SSRF пиннингом публичных IP; отключается флагом `--no-public-relay` в CLI). Ручной выбор режима (*Friend-Host*, *Свой VPS / узел*, *Узел сообщества*), порт и диагностика сети скрыты в свёрнутом разделе **Дополнительные настройки**.
 - **Мои комнаты (переключение в 1 клик)**: созданные и добавленные комнаты сохраняются в файле `lan_rooms.json` с правами `0600`. Переключайтесь между комнатами одним нажатием (одновременно активна только одна комната, чтобы не ломать UDP broadcast в Wine), копируйте коды приглашений, сохраняйте `.toml` для Windows или удаляйте комнаты.
 - **Друзья на Windows**: нажмите **Сохранить .toml для Windows (EasyTier GUI)** (или выполните `vitrine lan export-toml`) и передайте файл — на Windows достаточно открыть EasyTier GUI → Import Config → Start и подключиться к виртуальному IP хоста в игре.
 - **Модель безопасности**: архивы EasyTier проходят обязательную fail-closed проверку SHA-256. Конфигурации комнат записываются атомарно с правами `0600` в каталог `0700`, секрет сети не передаётся в аргументах процесса, а временные файлы удаляются при остановке. Кнопка **Включить запуск без пароля (1 клик)** в диалоге LAN или Менеджере рантаймов один раз выдаёт `CAP_NET_ADMIN` через `pkexec setcap` (с резервным запуском через `pkexec`).

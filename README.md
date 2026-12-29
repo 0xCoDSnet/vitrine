@@ -47,15 +47,15 @@ Download the package for your distribution from [GitHub Releases](https://github
 
 - **Fedora / RHEL**:
   ```bash
-  sudo dnf install ./vitrine-0.2.0-1.noarch.rpm
+  sudo dnf install ./vitrine-0.2.1-1.noarch.rpm
   ```
 - **Debian / Ubuntu**:
   ```bash
-  sudo apt install ./vitrine_0.2.0_all.deb
+  sudo apt install ./vitrine_0.2.1_all.deb
   ```
 - **Arch Linux**:
   ```bash
-  sudo pacman -U ./vitrine-0.2.0-1-any.pkg.tar.zst
+  sudo pacman -U ./vitrine-0.2.1-1-any.pkg.tar.zst
   ```
 
 ### User-Space Installer (No `sudo` Required)
@@ -66,7 +66,7 @@ Install system GTK4 bindings once (if not already installed):
 - Ubuntu / Debian: `sudo apt install python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`
 - Arch Linux: `sudo pacman -S python python-gobject gtk4 libadwaita`
 
-Then run the user-space installer from a release tarball (`vitrine-0.2.0-linux-portable.tar.gz`) or git checkout:
+Then run the user-space installer from a release tarball (`vitrine-0.2.1-linux-portable.tar.gz`) or git checkout:
 
 ```bash
 ./packaging/install.sh
@@ -106,7 +106,7 @@ vitrine [OPTIONS] [COMMAND]
 | `vitrine stop <game_id>` | Stop a running game prefix cleanly via `wineserver -k` / fallback signals |
 | `vitrine list` | List configured games with prefix running state |
 | `vitrine lan install [--tag TAG]` | Download, verify SHA-256, and install EasyTier |
-| `vitrine lan create [FLAGS]` | Host a P2P LAN room (`--mode auto\|friend_host\|custom_relay\|community_relay`, `--auto-install`, `--relay URI`, `--name`, `--export-toml PATH`, `--no-save`) |
+| `vitrine lan create [FLAGS]` | Host a P2P LAN room (`--mode auto\|friend_host\|custom_relay\|community_relay`, `--auto-install`, `--relay URI`, `--no-public-relay`, `--name`, `--export-toml PATH`, `--no-save`) |
 | `vitrine lan join <invite_uri> \| --invite-file PATH` | Join a room from a `vitrine-lan://v1/...` invite code (or file / `-` stdin; auto-saves unless `--no-save`) |
 | `vitrine lan rooms [--json]` | List saved LAN rooms (`lan_rooms.json`) |
 | `vitrine lan connect <room_id> [--auto-install]` | Connect or switch in 1 step to a saved LAN room (fail-closed stop of active room first) |
@@ -117,7 +117,7 @@ vitrine [OPTIONS] [COMMAND]
 | `vitrine update [--check\|--apply] [--runtimes-only] [--json]` | Check for or apply Vitrine and runtime updates (fail-closed SHA-256 + atomic rollback) |
 | `--root PATH` | Use a portable root directory (overrides `VITRINE_ROOT` and XDG paths) |
 | `--check-ui` | Verify GTK4 and Libadwaita bindings and exit |
-| `--version` | Print `vitrine 0.2.0` and exit |
+| `--version` | Print `vitrine 0.2.1` and exit |
 
 ## Automatic Updates & 1-Click Setup
 
@@ -131,7 +131,7 @@ vitrine [OPTIONS] [COMMAND]
 
 Open **Virtual LAN (P2P)** from the headerbar (or use `vitrine lan ...`) to play LAN-capable games with friends:
 
-- **Zero-barrier Auto Mode**: EasyTier downloads automatically on first room creation or join. The default **Auto** mode probes IPv6/STUN/UPnP and picks direct P2P (*Friend-Host*) when reachable or falls back to an E2EE relay behind CGNAT. Manual modes (*Friend-Host*, *Own VPS / Relay*, *Community Fallback*), custom ports, and reachability diagnostics live inside collapsed **Advanced Settings**.
+- **Zero-barrier Auto Mode**: EasyTier downloads automatically on first room creation or join. The default **Auto** mode probes IPv6/STUN/UPnP and picks direct P2P (*Friend-Host*) when reachable, uses your saved relay if configured, or automatically selects the fastest live public E2EE community node behind NAT/CGNAT (with anti-SSRF public-IP pinning; disable via `--no-public-relay` in CLI). Manual modes (*Friend-Host*, *Own VPS / Relay*, *Community Relay*), custom ports, and reachability diagnostics live inside collapsed **Advanced Settings**.
 - **My Rooms (1-click switching)**: Created and joined rooms are saved locally in `0600` `lan_rooms.json`. Switch between saved rooms with one click (only one room stays active at a time so Wine UDP broadcasts never conflict), copy invites, export Windows `.toml`, or remove rooms.
 - **Windows friends**: Click **Save .toml for Windows (EasyTier GUI)** (or run `vitrine lan export-toml`) and send the file to friends on Windows — they import it in EasyTier GUI, click Start, and join your Virtual IP in-game.
 - **Security model**: EasyTier archives require fail-closed SHA-256 verification. Room configs are written atomically with `0600` permissions in a `0700` runtime directory, secrets never appear on process command lines, and temporary files are removed when the session stops. Click **Enable passwordless start (1 click)** in LAN or Runtime Manager to grant `CAP_NET_ADMIN` once via `pkexec setcap` (with fallback to `pkexec`).

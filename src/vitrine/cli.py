@@ -22,14 +22,17 @@ from vitrine.core.lan import (
     LanCreateMode,
     LanManager,
     LanRoomStore,
+    RelayRequiredError,
     decode_invite,
     detect_privilege_method,
     encode_invite,
     format_setcap_hint,
     generate_room_config,
+    host_endpoints_from_report,
     probe_reachability,
     render_easytier_toml,
     resolve_auto_room_params,
+    select_fastest_public_relay,
 )
 from vitrine.core.paths import AppPaths, resolve_paths
 from vitrine.core.prefix import (
@@ -239,6 +242,8 @@ def _cmd_lan_create(
     foreground: bool,
     auto_install: bool = False,
     no_save: bool = False,
+    verify_relays: bool = True,
+    allow_public_discovery: bool = True,
 ) -> int:
     if auto_install:
         rt_mgr = RuntimeManager(paths)
@@ -247,6 +252,11 @@ def _cmd_lan_create(
             if install_rc != 0:
                 return install_rc
 
+    try:
+        default_relay = load_config(paths).settings.lan_default_relay
+    except Exception:  # noqa: BLE001
+        default_relay = ""
+
     report = None
     host_endpoints: list[str] = []
     if mode == "friend_host" or (mode == "auto" and not relays):
@@ -254,25 +264,39 @@ def _cmd_lan_create(
         for warning in report.warnings:
             print(f"Warning: {warning}", file=sys.stderr)
         if mode == "friend_host":
-            if report.ipv6_addr:
-                host_endpoints.append(f"tcp://[{report.ipv6_addr}]:{port}")
-                host_endpoints.append(f"udp://[{report.ipv6_addr}]:{port}")
-            if report.public_ipv4:
-                mapped = report.mapped_port or port
-                host_endpoints.append(f"tcp://{report.public_ipv4}:{mapped}")
-                host_endpoints.append(f"udp://{report.public_ipv4}:{mapped}")
+            host_endpoints.extend(host_endpoints_from_report(report, port))
 
     try:
+        effective_relays = list(relays)
+        relay_rtt_ms: float | None = None
+        already_verified_relay = False
+
+        if mode == "custom_relay" and not effective_relays and default_relay:
+            effective_relays = [default_relay]
+        elif mode == "community_relay" and not effective_relays:
+            if not allow_public_discovery:
+                raise RelayRequiredError(
+                    "community_relay mode requires --relay when --no-public-relay is set."
+                )
+            best_uri, relay_rtt_ms = select_fastest_public_relay()
+            effective_relays = [best_uri]
+            already_verified_relay = True
+
         resolution = resolve_auto_room_params(
             mode,
             report=report,
-            relays=relays,
+            relays=effective_relays,
+            default_relay=default_relay,
+            verify_relays=verify_relays,
             listen_port=port,
             host_endpoints=host_endpoints,
+            allow_public_discovery=allow_public_discovery,
         )
+        if resolution.relay_rtt_ms is not None:
+            relay_rtt_ms = resolution.relay_rtt_ms
         cfg = generate_room_config(
             mode=resolution.mode,
-            relays=relays,
+            relays=resolution.relays,
             room_name=room_name,
             listen_port=port,
             host_endpoints=resolution.host_endpoints,
@@ -282,15 +306,36 @@ def _cmd_lan_create(
         if export_toml is not None:
             saved = lan_mgr.export_windows_toml(cfg, export_toml.expanduser())
             print(f"Exported Windows EasyTier config: {saved}")
-        status = lan_mgr.start(cfg, is_host=True, foreground=foreground)
+        # For mode=="auto" or auto-selected community_relay, relays were already verified;
+        # for explicit relay modes, pass verify_relays to LanManager.start().
+        verify_in_start = verify_relays and mode != "auto" and not already_verified_relay
+        status = lan_mgr.start(
+            cfg,
+            is_host=True,
+            foreground=foreground,
+            verify_relays=verify_in_start,
+        )
         if not no_save:
             LanRoomStore(paths).save_room(cfg, is_host=True)
+            if cfg.mode == "custom_relay" and cfg.peers:
+                try:
+                    update_config(
+                        paths,
+                        lambda c: setattr(c.settings, "lan_default_relay", cfg.peers[0]),
+                    )
+                except (OSError, ValueError) as save_exc:
+                    print(
+                        f"Warning: could not save default LAN relay: {save_exc}",
+                        file=sys.stderr,
+                    )
     except Exception as exc:  # noqa: BLE001
         print(f"Failed to start LAN room: {exc}", file=sys.stderr)
         return 1
 
     invite = status.invite_uri or encode_invite(cfg)
     print(f"LAN room started (mode={cfg.mode}, ip={cfg.host_ip}, pid={status.pid})")
+    if relay_rtt_ms is not None and cfg.peers:
+        print(f"Relay:  {cfg.peers[0]} (~{max(1, round(relay_rtt_ms))} ms, E2EE)")
     if cfg.room_name:
         print(f"Room:   {cfg.room_name}")
     print(f"Invite: {invite}")
@@ -789,6 +834,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not save this room to the saved LAN rooms list.",
     )
+    p_lan_create.add_argument(
+        "--no-verify-relay",
+        action="store_true",
+        help="Skip live DNS/TCP reachability check for relay nodes.",
+    )
+    p_lan_create.add_argument(
+        "--no-public-relay",
+        action="store_true",
+        help="Disable automatic selection of public community relay nodes behind NAT/CGNAT.",
+    )
 
     p_lan_join = lan_sub.add_parser("join", help="Join a P2P LAN room via invite URI.")
     p_lan_join.add_argument(
@@ -964,6 +1019,8 @@ def main(argv: list[str] | None = None) -> int:
                 foreground=args.foreground,
                 auto_install=bool(args.auto_install),
                 no_save=bool(args.no_save),
+                verify_relays=not bool(args.no_verify_relay),
+                allow_public_discovery=not bool(args.no_public_relay),
             )
         if args.lan_command == "join":
             return _cmd_lan_join(

@@ -6,6 +6,7 @@ import atexit
 import base64
 import contextlib
 import fcntl
+import http.client
 import ipaddress
 import itertools
 import json
@@ -17,6 +18,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import struct
 import subprocess
@@ -25,6 +27,7 @@ import urllib.parse
 import uuid
 from collections import Counter
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,10 +38,28 @@ from vitrine.runners.manager import RuntimeManager
 
 DEFAULT_LISTEN_PORT = 11010
 COMMUNITY_RELAY_URI = "tcp://public.easytier.top:11010"
+COMMUNITY_RELAY_SEEDS: tuple[str, ...] = (
+    "tcp://us01.225284.xyz:11010",
+    "tcp://et1.fuis.top:11010",
+    "tcp://ethd.ruixuan.online:22020",
+    "tcp://et.basd1.de:11010",
+    "tcp://et-cn-02.kivotos.online:11010",
+)
+COMMUNITY_RELAY_DIRECTORY_URL = "https://info.qtet.cn/uptime/status/easytier"
 INVITE_PREFIX = "vitrine-lan://v1/"
 MAX_INVITE_BYTES = 8192
 LAN_ROOMS_SCHEMA = 1
 ALLOWED_PEER_SCHEMES = frozenset({"tcp", "udp", "quic", "wss", "ws", "faketcp", "wg"})
+_TCP_PEER_SCHEMES = frozenset({"tcp", "ws", "wss", "faketcp"})
+_UDP_PEER_SCHEMES = frozenset({"udp", "quic", "wg"})
+
+
+class RelayRequiredError(ValueError):
+    """Raised when NAT/CGNAT prevents direct hosting and no relay URI is configured."""
+
+
+class RelayUnreachableError(ValueError):
+    """Raised when configured relay node(s) fail live DNS/TCP reachability checks."""
 
 LanMode = Literal["friend_host", "custom_relay", "community_relay"]
 LanCreateMode = Literal["auto", "friend_host", "custom_relay", "community_relay"]
@@ -63,6 +84,17 @@ _ALLOWED_PRIVATE_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network("10.0.0.0/8"),  # RFC 1918
     ipaddress.IPv4Network("172.16.0.0/12"),  # RFC 1918
     ipaddress.IPv4Network("192.168.0.0/16"),  # RFC 1918
+)
+_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
+_DISCOVERED_RELAY_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])("
+    r"tcp://(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*):[0-9]{1,5}"
+    r"|wss://(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*):[0-9]{1,5}"
+    r"(?:/(?:[A-Za-z0-9._/-]*[A-Za-z0-9_/-])?)?"
+    r")(?![0-9A-Za-z_/?#@%:-])",
+    re.IGNORECASE | re.ASCII,
 )
 
 _STUN_MAGIC_COOKIE = 0x2112A442
@@ -152,12 +184,14 @@ class ReachabilityReport:
 
 @dataclass(frozen=True)
 class AutoRoomResolution:
-    """Resolved concrete LAN mode and host endpoints for room creation."""
+    """Resolved concrete LAN mode, host endpoints, and relays for room creation."""
 
     mode: LanMode
     host_endpoints: tuple[str, ...]
     reachability: ReachabilityReport | None
     fallback_reason: str = ""
+    relays: tuple[str, ...] = ()
+    relay_rtt_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -376,6 +410,430 @@ def _dedupe_validated_peers(uris: Sequence[str]) -> tuple[str, ...]:
     return tuple(result)
 
 
+def host_endpoints_from_report(
+    report: ReachabilityReport | None,
+    listen_port: int = DEFAULT_LISTEN_PORT,
+) -> list[str]:
+    """Build direct host endpoint URIs from a ReachabilityReport.
+
+    Uses `report.mapped_port` ONLY when `report.upnp_available` is True and
+    `report.mapped_port` is set; otherwise always uses `listen_port` (never
+    an ephemeral STUN source port).
+    """
+    validated_port = _validate_listen_port(listen_port)
+    if report is None:
+        return []
+    endpoints: list[str] = []
+    if report.ipv6_addr:
+        endpoints.append(f"tcp://[{report.ipv6_addr}]:{validated_port}")
+        endpoints.append(f"udp://[{report.ipv6_addr}]:{validated_port}")
+    if report.public_ipv4:
+        effective_port = (
+            report.mapped_port
+            if (report.upnp_available and report.mapped_port)
+            else validated_port
+        )
+        endpoints.append(f"tcp://{report.public_ipv4}:{effective_port}")
+        endpoints.append(f"udp://{report.public_ipv4}:{effective_port}")
+    return endpoints
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    """Return True iff `ip_str` is a globally routable public IPv4 or IPv6 address."""
+    if not isinstance(ip_str, str) or not ip_str or "%" in ip_str:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.scope_id is not None:
+            return False
+        if addr.is_site_local:
+            return False
+        if addr.ipv4_mapped is not None:
+            return False
+        if addr.sixtofour is not None or addr.teredo is not None:
+            return False
+        if addr in _NAT64_WELL_KNOWN_NETWORK or addr in _NAT64_LOCAL_NETWORK:
+            return False
+    elif addr in _CGNAT_NETWORK:
+        return False
+
+    if (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        return False
+    return bool(addr.is_global)
+
+
+def probe_relay_latency(
+    uri: str,
+    timeout: float = 2.0,
+    *,
+    require_public_ip: bool = False,
+) -> tuple[bool, float | None, str]:
+    """Validate and probe a relay URI, returning `(ok, rtt_ms, reason)`.
+
+    When `require_public_ip=True`, every resolved address must pass `_is_public_ip()`,
+    and TCP connects directly to the verified resolved `sockaddr` (no DNS re-resolution).
+    """
+    try:
+        validated = validate_peer_uri(uri)
+    except ValueError as exc:
+        return (False, None, str(exc))
+
+    parsed = urllib.parse.urlsplit(validated)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    port = parsed.port
+    if not host or port is None:
+        return (False, None, f"Invalid relay URI: {validated!r}")
+
+    step_timeout = max(0.1, float(timeout))
+    sock_type = socket.SOCK_STREAM if scheme in _TCP_PEER_SCHEMES else socket.SOCK_DGRAM
+    try:
+        infos = socket.getaddrinfo(host, port, type=sock_type)
+    except socket.gaierror as exc:
+        return (False, None, f"DNS lookup failed for {host}: {exc}")
+    except OSError as exc:
+        return (False, None, f"Address lookup failed for {host}: {exc}")
+
+    if not infos:
+        return (False, None, f"No addresses resolved for {host}")
+
+    if require_public_ip:
+        for info in infos:
+            sockaddr = info[4]
+            ip_str = str(sockaddr[0]) if sockaddr else ""
+            if not _is_public_ip(ip_str):
+                return (False, None, f"Relay {host} resolved to non-public IP {ip_str}")
+
+    if scheme in _UDP_PEER_SCHEMES:
+        return (True, None, "ok")
+
+    deadline = time.monotonic() + step_timeout
+    last_exc: OSError | None = None
+    for family, stype, proto, _canonname, sockaddr in infos:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            with socket.socket(family, stype, proto) as sock:
+                sock.settimeout(remaining)
+                t0 = time.perf_counter()
+                sock.connect(sockaddr)
+                rtt_ms = (time.perf_counter() - t0) * 1000.0
+                return (True, rtt_ms, "ok")
+        except OSError as exc:
+            last_exc = exc
+
+    if last_exc is not None:
+        return (False, None, f"TCP connect failed to {host}:{port}: {last_exc}")
+    return (False, None, f"TCP connect timed out to {host}:{port}")
+
+
+def probe_relay_reachable(
+    uri: str,
+    timeout: float = 2.0,
+    *,
+    require_public_ip: bool = False,
+) -> tuple[bool, str]:
+    """Validate and probe a relay URI (DNS + TCP connect for TCP-based schemes, no secrets sent)."""
+    ok, _rtt_ms, reason = probe_relay_latency(
+        uri,
+        timeout=timeout,
+        require_public_ip=require_public_ip,
+    )
+    return (ok, reason)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to pre-verified socket addresses with full TLS SNI/cert validation."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        resolved_infos: list[tuple[Any, ...]],
+        *,
+        timeout: float,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(host, port=port, timeout=timeout, context=context)
+        self._resolved_infos = resolved_infos
+
+    def connect(self) -> None:
+        deadline = time.monotonic() + max(0.1, float(self.timeout or 3.0))
+        last_exc: OSError | None = None
+        raw_sock: socket.socket | None = None
+        for family, stype, proto, _canonname, sockaddr in self._resolved_infos:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock = socket.socket(family, stype, proto)
+            try:
+                sock.settimeout(remaining)
+                sock.connect(sockaddr)
+                raw_sock = sock
+                break
+            except OSError as exc:
+                sock.close()
+                last_exc = exc
+        if raw_sock is None:
+            if last_exc is not None:
+                raise last_exc
+            raise TimeoutError(f"Timed out connecting to {self.host}:{self.port}")
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+def _validate_https_directory_url(url: str) -> tuple[str, int, str]:
+    """Validate an HTTPS directory URL (no userinfo, valid host/port). Returns (host, port, target)."""
+    if not isinstance(url, str) or not url or len(url) > 2048:
+        raise ValueError("Invalid directory URL")
+    _reject_control_chars(url, "directory URL")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Directory URL must use https://")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Directory URL must not contain userinfo")
+    host = parsed.hostname
+    if not host or "%" in host or "%" in parsed.netloc:
+        raise ValueError("Directory URL missing valid host")
+    port = parsed.port if parsed.port is not None else 443
+    if not (1 <= port <= 65535):
+        raise ValueError("Directory URL has invalid port")
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    return host, port, target
+
+
+def discover_community_relays(
+    url: str = COMMUNITY_RELAY_DIRECTORY_URL,
+    *,
+    timeout: float = 3.0,
+    max_bytes: int = 524288,
+    max_candidates: int = 16,
+) -> list[str]:
+    """Fetch public EasyTier community relay URIs (`tcp://`, `wss://`) over pinned HTTPS.
+
+    Fails closed on any SSRF, DNS-rebinding, TLS, redirect, or network error by returning `[]`.
+    """
+    if max_candidates <= 0 or max_bytes <= 0:
+        return []
+
+    step_timeout = max(0.1, float(timeout))
+    deadline = time.monotonic() + step_timeout
+    byte_cap = int(max_bytes)
+    cand_cap = int(max_candidates)
+    current_url = url
+    body = ""
+
+    try:
+        ssl_ctx = ssl.create_default_context()
+        for _hop in range(3):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return []
+            host, port, target = _validate_https_directory_url(current_url)
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            if not infos:
+                return []
+            for info in infos:
+                sockaddr = info[4]
+                ip_str = str(sockaddr[0]) if sockaddr else ""
+                if not _is_public_ip(ip_str):
+                    return []
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return []
+            conn = _PinnedHTTPSConnection(
+                host,
+                port,
+                list(infos),
+                timeout=remaining,
+                context=ssl_ctx,
+            )
+            try:
+                conn.request(
+                    "GET",
+                    target,
+                    headers={
+                        "User-Agent": "vitrine-lan-relay-discovery/1.0",
+                        "Accept": "text/html,application/json,text/plain;q=0.9,*/*;q=0.1",
+                        "Accept-Encoding": "identity",
+                    },
+                )
+                resp = conn.getresponse()
+                if resp.status in (301, 302, 303, 307, 308):
+                    location = resp.getheader("Location")
+                    if not location:
+                        return []
+                    current_url = urllib.parse.urljoin(current_url, location)
+                    continue
+                if resp.status != 200:
+                    return []
+                chunks: list[bytes] = []
+                total_read = 0
+                while total_read < byte_cap:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return []
+                    sock = getattr(conn, "sock", None)
+                    if sock is not None:
+                        sock.settimeout(remaining)
+                    chunk = resp.read(min(16384, byte_cap - total_read))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total_read += len(chunk)
+                body = b"".join(chunks).decode("utf-8", errors="ignore")
+                break
+            finally:
+                conn.close()
+        else:
+            return []
+    except Exception:  # noqa: BLE001
+        return []
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _DISCOVERED_RELAY_RE.finditer(body):
+        raw_uri = match.group(1)
+        try:
+            validated = validate_peer_uri(raw_uri)
+        except ValueError:
+            continue
+        parsed = urllib.parse.urlsplit(validated)
+        if parsed.scheme.lower() not in ("tcp", "wss"):
+            continue
+        cand_host = parsed.hostname or ""
+        try:
+            ipaddress.ip_address(cand_host)
+            is_literal_ip = True
+        except ValueError:
+            is_literal_ip = False
+        if is_literal_ip and not _is_public_ip(cand_host):
+            continue
+        if validated not in seen:
+            seen.add(validated)
+            found.append(validated)
+            if len(found) >= cand_cap:
+                break
+    return found
+
+
+def select_fastest_public_relay(
+    candidates: Sequence[str] | None = None,
+    *,
+    include_dynamic: bool = True,
+    timeout: float = 2.0,
+    max_workers: int = 8,
+) -> tuple[str, float]:
+    """Probe public community relay candidates in parallel and return `(best_uri, rtt_ms)`.
+
+    Only connects to globally routable public IPs (`require_public_ip=True`). Falls back
+    to `discover_community_relays()` only when all initial candidates fail and
+    `include_dynamic=True`. Raises `RelayUnreachableError` if no live relay is found.
+    """
+    step_timeout = max(0.1, float(timeout))
+    workers = max(1, min(16, int(max_workers)))
+
+    initial_raw = COMMUNITY_RELAY_SEEDS if candidates is None else candidates
+    initial_pool: list[str] = []
+    seen_initial: set[str] = set()
+    for raw in initial_raw:
+        try:
+            validated = validate_peer_uri(raw)
+        except ValueError:
+            continue
+        if validated not in seen_initial:
+            seen_initial.add(validated)
+            initial_pool.append(validated)
+
+    def _probe_pool(pool: Sequence[str]) -> tuple[list[tuple[str, float]], list[str]]:
+        if not pool:
+            return ([], [])
+        successes: list[tuple[str, float]] = []
+        failures: list[str] = []
+        with ThreadPoolExecutor(max_workers=min(workers, len(pool))) as executor:
+            futures = [
+                (
+                    uri,
+                    executor.submit(
+                        probe_relay_latency,
+                        uri,
+                        step_timeout,
+                        require_public_ip=True,
+                    ),
+                )
+                for uri in pool
+            ]
+            for uri, fut in futures:
+                try:
+                    ok, rtt_ms, reason = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    failures.append(f"{uri} ({exc})")
+                    continue
+                if ok and rtt_ms is not None:
+                    successes.append((uri, rtt_ms))
+                else:
+                    failures.append(f"{uri} ({reason})")
+        return (successes, failures)
+
+    successes, failures = _probe_pool(initial_pool)
+    if successes:
+        return min(successes, key=lambda item: item[1])
+
+    if include_dynamic:
+        dyn_timeout = min(3.0, max(1.0, step_timeout * 1.5))
+        discovered = discover_community_relays(timeout=dyn_timeout)
+        extra = [uri for uri in discovered if uri not in seen_initial]
+        dyn_successes, dyn_failures = _probe_pool(extra)
+        failures.extend(dyn_failures)
+        if dyn_successes:
+            return min(dyn_successes, key=lambda item: item[1])
+
+    summary = "; ".join(failures[:5]) if failures else "no candidates available"
+    raise RelayUnreachableError(f"No reachable public community relay nodes: {summary}")
+
+
+def verify_relays_reachable(
+    relays: Sequence[str],
+    *,
+    timeout: float = 2.0,
+) -> list[str]:
+    """Validate and verify relay URIs; return reachable ones or raise RelayUnreachableError."""
+    validated = _dedupe_validated_peers(relays)
+    if not validated:
+        raise RelayRequiredError("At least one relay URI is required.")
+
+    reachable: list[str] = []
+    failures: list[str] = []
+    for uri in validated:
+        ok, reason = probe_relay_reachable(uri, timeout=timeout)
+        if ok:
+            reachable.append(uri)
+        else:
+            failures.append(f"{uri} ({reason})")
+
+    if not reachable:
+        raise RelayUnreachableError(f"No reachable relay nodes: {'; '.join(failures)}")
+    return reachable
+
+
 # ---------------------------------------------------------------------------
 # Room Generation & Invite Codec
 # ---------------------------------------------------------------------------
@@ -386,11 +844,16 @@ def resolve_auto_room_params(
     *,
     report: ReachabilityReport | None = None,
     relays: Sequence[str] = (),
+    default_relay: str = "",
+    verify_relays: bool = True,
+    relay_timeout: float = 2.0,
     listen_port: int = DEFAULT_LISTEN_PORT,
     host_endpoints: Sequence[str] = (),
+    allow_public_discovery: bool = True,
+    include_dynamic_relays: bool = True,
 ) -> AutoRoomResolution:
     """
-    Resolve `auto` room creation mode into a concrete `LanMode` and host endpoints.
+    Resolve `auto` room creation mode into a concrete `LanMode`, host endpoints, and relays.
 
     When `mode != "auto"`, returns the validated explicit mode and provided endpoints
     without probing the network.
@@ -402,26 +865,28 @@ def resolve_auto_room_params(
             host_endpoints=tuple(host_endpoints),
             reachability=report,
             fallback_reason="",
+            relays=tuple(relays),
         )
 
-    if relays:
-        return AutoRoomResolution(
-            mode="custom_relay",
-            host_endpoints=tuple(host_endpoints),
-            reachability=report,
-            fallback_reason="custom_relay",
-        )
-
-    actual_report = report if report is not None else probe_reachability(listen_port=validated_port)
-    if actual_report.can_friend_host:
+    if host_endpoints:
         endpoints = list(host_endpoints)
-        if actual_report.ipv6_addr:
-            endpoints.append(f"tcp://[{actual_report.ipv6_addr}]:{validated_port}")
-            endpoints.append(f"udp://[{actual_report.ipv6_addr}]:{validated_port}")
-        if actual_report.public_ipv4:
-            mapped = actual_report.mapped_port or validated_port
-            endpoints.append(f"tcp://{actual_report.public_ipv4}:{mapped}")
-            endpoints.append(f"udp://{actual_report.public_ipv4}:{mapped}")
+        if report is not None and report.can_friend_host:
+            endpoints.extend(host_endpoints_from_report(report, validated_port))
+        deduped = _dedupe_validated_peers(endpoints)
+        return AutoRoomResolution(
+            mode="friend_host",
+            host_endpoints=deduped,
+            reachability=report,
+            fallback_reason="direct_p2p",
+        )
+
+    actual_report = (
+        report
+        if report is not None
+        else (None if relays else probe_reachability(listen_port=validated_port))
+    )
+    if actual_report is not None and actual_report.can_friend_host:
+        endpoints = host_endpoints_from_report(actual_report, validated_port)
         deduped = _dedupe_validated_peers(endpoints)
         return AutoRoomResolution(
             mode="friend_host",
@@ -430,11 +895,42 @@ def resolve_auto_room_params(
             fallback_reason="direct_p2p",
         )
 
+    candidates = (
+        list(relays)
+        if relays
+        else ([default_relay.strip()] if default_relay and default_relay.strip() else [])
+    )
+    if not candidates:
+        if allow_public_discovery:
+            best_uri, best_rtt_ms = select_fastest_public_relay(
+                include_dynamic=include_dynamic_relays,
+                timeout=relay_timeout,
+            )
+            return AutoRoomResolution(
+                mode="community_relay",
+                host_endpoints=(),
+                reachability=actual_report,
+                fallback_reason="public_relay",
+                relays=(best_uri,),
+                relay_rtt_ms=best_rtt_ms,
+            )
+        raise RelayRequiredError(
+            "Behind NAT/CGNAT without UPnP or global IPv6: a relay node (own VPS or working "
+            "community node) is required, or have a friend with a public IP/IPv6 host the room "
+            f"(or select friend_host manually if port {validated_port} is forwarded)."
+        )
+
+    if verify_relays:
+        usable = verify_relays_reachable(candidates, timeout=relay_timeout)
+    else:
+        usable = list(_dedupe_validated_peers(candidates))
+
     return AutoRoomResolution(
-        mode="community_relay",
+        mode="custom_relay",
         host_endpoints=(),
         reachability=actual_report,
-        fallback_reason="nat_fallback",
+        fallback_reason="custom_relay" if relays else "nat_relay",
+        relays=tuple(usable),
     )
 
 
@@ -442,19 +938,25 @@ def generate_room_config(
     *,
     mode: LanCreateMode = "friend_host",
     relays: Sequence[str] = (),
+    default_relay: str = "",
+    verify_relays: bool = True,
+    relay_timeout: float = 2.0,
     room_name: str = "",
     listen_port: int = DEFAULT_LISTEN_PORT,
     host_endpoints: Sequence[str] = (),
     reachability: ReachabilityReport | None = None,
+    allow_public_discovery: bool = True,
+    include_dynamic_relays: bool = True,
 ) -> LanRoomConfig:
     """
     Generate a fresh high-entropy LAN room configuration.
 
     Mode semantics:
       - `auto`: resolves via `resolve_auto_room_params()` into a concrete `LanMode`.
-      - `friend_host`: NEVER silently adds COMMUNITY_RELAY_URI.
+      - `friend_host`: NEVER silently adds any third-party relay.
       - `custom_relay`: requires at least one validated URI in `relays`.
-      - `community_relay`: explicitly includes COMMUNITY_RELAY_URI (+ optional extra relays).
+      - `community_relay`: requires at least one explicit validated URI in `relays`
+        (no dead default public relay is injected).
     """
     validated_port = _validate_listen_port(listen_port)
     validated_room = _validate_room_name(room_name)
@@ -464,26 +966,38 @@ def generate_room_config(
             "auto",
             report=reachability,
             relays=relays,
+            default_relay=default_relay,
+            verify_relays=verify_relays,
+            relay_timeout=relay_timeout,
             listen_port=validated_port,
             host_endpoints=host_endpoints,
+            allow_public_discovery=allow_public_discovery,
+            include_dynamic_relays=include_dynamic_relays,
         )
         validated_mode = resolution.mode
         effective_endpoints: Sequence[str] = resolution.host_endpoints
+        effective_relays: Sequence[str] = resolution.relays
     else:
         validated_mode = _validate_mode(mode)
         effective_endpoints = host_endpoints
+        effective_relays = relays
 
-    validated_relays = _dedupe_validated_peers(relays)
+    validated_relays = _dedupe_validated_peers(effective_relays)
     validated_endpoints = _dedupe_validated_peers(effective_endpoints)
 
     if validated_mode == "friend_host":
         peers = _dedupe_validated_peers([*validated_endpoints, *validated_relays])
     elif validated_mode == "custom_relay":
         if not validated_relays:
-            raise ValueError("custom_relay mode requires at least one relay URI")
+            raise RelayRequiredError("custom_relay mode requires at least one relay URI")
         peers = _dedupe_validated_peers([*validated_relays, *validated_endpoints])
     else:
-        peers = _dedupe_validated_peers([COMMUNITY_RELAY_URI, *validated_relays])
+        if not validated_relays:
+            raise RelayRequiredError(
+                "community_relay mode requires an explicit relay URI "
+                "(no built-in public relay server is available)"
+            )
+        peers = _dedupe_validated_peers([*validated_relays, *validated_endpoints])
 
     network_name = secrets.token_urlsafe(24)
     network_secret = secrets.token_urlsafe(24)
@@ -867,17 +1381,17 @@ def probe_reachability(
         )
     else:
         can_friend_host = False
-        recommended_mode = "community_relay"
+        recommended_mode = "custom_relay"
         if not has_ipv6 and public_ipv4 is None:
             warnings.append(
                 "No global IPv6 and STUN probe failed (offline, firewall, or strict NAT). "
-                "Direct friend_host may be unreachable; consider custom_relay or community_relay."
+                "Direct friend_host may be unreachable; configure a custom_relay node."
             )
         else:
             warnings.append(
                 f"No global IPv6 and behind IPv4 NAT/possible CGNAT without UPnP. "
-                f"Forward TCP/UDP port {listen_port} for friend_host, or use custom_relay / "
-                "community_relay."
+                f"Forward TCP/UDP port {listen_port} for friend_host, or configure a custom_relay "
+                "node."
             )
 
     return ReachabilityReport(
@@ -1787,8 +2301,13 @@ class LanManager:
         startup_wait: float = 0.3,
         pkexec_startup_timeout: float = 45.0,
         hostname: str | None = None,
+        verify_relays: bool = False,
+        relay_timeout: float = 2.0,
     ) -> LanStatus:
         """Start `easytier-core` with private 0600 TOML config and loopback RPC portal."""
+        if verify_relays and cfg.mode in ("custom_relay", "community_relay"):
+            verify_relays_reachable(cfg.peers, timeout=relay_timeout)
+
         bins = self.runtime_manager.get_easytier_binaries()
         if bins is None:
             raise FileNotFoundError(
