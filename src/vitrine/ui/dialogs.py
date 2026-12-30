@@ -119,10 +119,20 @@ class AddGameDialog(Adw.Dialog):
         self._name_entry.connect("changed", self._on_name_changed)
         group.add(self._name_entry)
 
+        box.append(group)
+
+        adv_group = Adw.PreferencesGroup()
+        adv_expander = Adw.ExpanderRow(
+            title=t("installer.advanced_title"),
+            subtitle=t("add_game.advanced_sub"),
+            expanded=False,
+            use_markup=False,
+        )
+
         # Prefix ID
         self._prefix_entry = Adw.EntryRow(title=t("installer.prefix_id"), use_markup=False)
         self._prefix_entry.connect("changed", self._on_prefix_changed)
-        group.add(self._prefix_entry)
+        adv_expander.add_row(self._prefix_entry)
 
         # Prefix Path preview
         self._prefix_preview_row = Adw.ActionRow(
@@ -131,7 +141,7 @@ class AddGameDialog(Adw.Dialog):
             use_markup=False,
         )
         self._prefix_preview_row.set_subtitle_selectable(True)
-        group.add(self._prefix_preview_row)
+        adv_expander.add_row(self._prefix_preview_row)
 
         # Working Directory
         self._workdir_row = Adw.ActionRow(
@@ -143,14 +153,15 @@ class AddGameDialog(Adw.Dialog):
         wd_btn.connect("clicked", self._on_browse_workdir)
         self._workdir_row.add_suffix(wd_btn)
         self._workdir_row.set_activatable_widget(wd_btn)
-        group.add(self._workdir_row)
+        adv_expander.add_row(self._workdir_row)
 
         # Runner selector
         self._runner_combo = Adw.ComboRow(title=t("field.runner"), use_markup=False)
         self._populate_runners()
-        group.add(self._runner_combo)
+        adv_expander.add_row(self._runner_combo)
 
-        box.append(group)
+        adv_group.add(adv_expander)
+        box.append(adv_group)
         clamp.set_child(box)
         scrolled.set_child(clamp)
         toolbar_view.set_content(scrolled)
@@ -612,13 +623,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
         updates_group.add(self._version_row)
 
         general_page.add(updates_group)
-        self.add(general_page)
 
-        # Storage page
-        storage_page = Adw.PreferencesPage(
-            title=t("prefs.page_storage"),
-            icon_name="folder-symbolic",
-        )
+        # Directories group
         dirs_group = Adw.PreferencesGroup(title=esc(t("prefs.dirs_group")))
         for title_key, directory in (
             ("prefs.config_dir", paths.config_dir),
@@ -651,8 +657,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
             row.add_suffix(open_btn)
             dirs_group.add(row)
 
-        storage_page.add(dirs_group)
-        self.add(storage_page)
+        general_page.add(dirs_group)
+        self.add(general_page)
         self._loading = False
 
     def _copy_dir(self, directory: Path) -> None:

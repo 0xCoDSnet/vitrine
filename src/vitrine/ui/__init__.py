@@ -126,6 +126,26 @@ CSS = """
     min-width: 32px;
     min-height: 32px;
     padding: 4px 12px;
+    font-weight: 600;
+}
+.game-card-play:not(.destructive-action) {
+    background-color: alpha(currentColor, 0.08);
+    background-image: none;
+}
+.game-card-play:not(.destructive-action):hover {
+    background-color: alpha(@accent_bg_color, 0.18);
+    color: @accent_color;
+}
+.game-card-play:not(.destructive-action):active {
+    background-color: alpha(@accent_bg_color, 0.28);
+    color: @accent_color;
+}
+.notes-banner {
+    background-color: alpha(currentColor, 0.05);
+    border-radius: 10px;
+    padding: 8px 12px;
+    color: alpha(currentColor, 0.72);
+    font-size: 12px;
 }
 .game-card-fav {
     border-radius: 99px;

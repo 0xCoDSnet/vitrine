@@ -1064,13 +1064,20 @@ class LanView(Gtk.Box):
         hero_top.append(hero_icon)
 
         hero_title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+        title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._hero_room_label = Gtk.Label(
             label=t("lan.room_unnamed"),
             xalign=0.0,
             wrap=True,
         )
         self._hero_room_label.add_css_class("title-2")
-        hero_title_box.append(self._hero_room_label)
+        title_row.append(self._hero_room_label)
+
+        self._hero_mode_chip = Gtk.Label(label="", valign=Gtk.Align.CENTER)
+        self._hero_mode_chip.add_css_class("chip-pill")
+        self._hero_mode_chip.set_visible(False)
+        title_row.append(self._hero_mode_chip)
+        hero_title_box.append(title_row)
 
         ip_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self._hero_ip_label = Gtk.Label(label=t("lan.ip_pending"), xalign=0.0, selectable=True)
@@ -1085,8 +1092,14 @@ class LanView(Gtk.Box):
         )
         self._hero_copy_ip_btn.add_css_class("flat")
         self._hero_copy_ip_btn.connect("clicked", self._on_copy_ip)
+        self._copy_ip_btn = self._hero_copy_ip_btn
         ip_line.append(self._hero_copy_ip_btn)
         hero_title_box.append(ip_line)
+
+        hint_lbl = Gtk.Label(label=t("lan.windows_hint_sub"), xalign=0.0, wrap=True)
+        hint_lbl.add_css_class("dim-label")
+        hint_lbl.add_css_class("caption")
+        hero_title_box.append(hint_lbl)
         hero_top.append(hero_title_box)
 
         self._session_status_pill = Gtk.Label(
@@ -1100,10 +1113,12 @@ class LanView(Gtk.Box):
         hero_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._hero_copy_invite_btn = Gtk.Button(label=t("lan.copy_invite_btn"))
         self._hero_copy_invite_btn.connect("clicked", self._on_copy_invite)
+        self._copy_invite_btn = self._hero_copy_invite_btn
         hero_actions.append(self._hero_copy_invite_btn)
 
         self._hero_export_toml_btn = Gtk.Button(label=t("lan.export_toml_btn"))
         self._hero_export_toml_btn.connect("clicked", self._on_export_toml)
+        self._export_toml_btn = self._hero_export_toml_btn
         hero_actions.append(self._hero_export_toml_btn)
 
         spacer = Gtk.Box(hexpand=True)
@@ -1119,84 +1134,18 @@ class LanView(Gtk.Box):
 
         root.append(hero_card)
 
-        # 1. Session Info Group
-        session_group = Adw.PreferencesGroup(title=esc(t("lan.session_group")))
-
-        self._session_status_row = Adw.ActionRow(title=t("lan.status_row"), use_markup=False)
-        session_group.add(self._session_status_row)
-
+        # Keep lightweight off-screen reference synced for external/test inspection.
         self._session_ip_row = Adw.ActionRow(
             title=t("lan.ip_row"),
             subtitle=t("lan.ip_pending"),
             use_markup=False,
         )
-        self._session_ip_row.set_subtitle_selectable(True)
-        self._copy_ip_btn = Gtk.Button(
-            icon_name="edit-copy-symbolic",
-            tooltip_text=t("common.copy"),
-            valign=Gtk.Align.CENTER,
-        )
-        self._copy_ip_btn.add_css_class("flat")
-        self._copy_ip_btn.connect("clicked", self._on_copy_ip)
-        self._session_ip_row.add_suffix(self._copy_ip_btn)
-        session_group.add(self._session_ip_row)
 
-        self._session_mode_row = Adw.ActionRow(
-            title=t("lan.mode_row"),
-            subtitle="",
-            use_markup=False,
-        )
-        session_group.add(self._session_mode_row)
-
-        self._session_room_row = Adw.ActionRow(
-            title=t("lan.room_row"),
-            subtitle=t("lan.room_unnamed"),
-            use_markup=False,
-        )
-        session_group.add(self._session_room_row)
-
-        root.append(session_group)
-
-        # 2. Invite & Windows Export Group
-        share_group = Adw.PreferencesGroup(title=esc(t("lan.share_group")))
-
-        self._copy_invite_row = Adw.ActionRow(
-            title=t("lan.copy_invite_btn"),
-            subtitle=t("lan.copy_invite_sub"),
-            use_markup=False,
-        )
-        self._copy_invite_btn = Gtk.Button(label=t("common.copy"), valign=Gtk.Align.CENTER)
-        self._copy_invite_btn.connect("clicked", self._on_copy_invite)
-        self._copy_invite_row.add_suffix(self._copy_invite_btn)
-        self._copy_invite_row.set_activatable_widget(self._copy_invite_btn)
-        share_group.add(self._copy_invite_row)
-
-        self._export_toml_row = Adw.ActionRow(
-            title=t("lan.export_toml_btn"),
-            subtitle=t("lan.export_toml_sub"),
-            use_markup=False,
-        )
-        self._export_toml_btn = Gtk.Button(label=t("common.save"), valign=Gtk.Align.CENTER)
-        self._export_toml_btn.connect("clicked", self._on_export_toml)
-        self._export_toml_row.add_suffix(self._export_toml_btn)
-        self._export_toml_row.set_activatable_widget(self._export_toml_btn)
-        share_group.add(self._export_toml_row)
-
-        hint_row = Adw.ActionRow(
-            title=t("lan.windows_hint_title"),
-            subtitle=t("lan.windows_hint_sub"),
-            use_markup=False,
-        )
-        hint_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
-        share_group.add(hint_row)
-
-        root.append(share_group)
-
-        # 3. Live Peers Group
+        # 1. Connected Peers Group
         self._peers_group = Adw.PreferencesGroup(title=esc(t("lan.peers_group")))
         root.append(self._peers_group)
 
-        # 4. Saved Rooms for 1-click switching
+        # 2. My Rooms for 1-click switching
         self._active_rooms_group = Adw.PreferencesGroup(title=esc(t("lan.rooms_group")))
         root.append(self._active_rooms_group)
 
@@ -1224,38 +1173,32 @@ class LanView(Gtk.Box):
         if status.error:
             self._session_status_pill.set_text(t("lan.status_error"))
             self._session_status_pill.add_css_class("status-pill-stopped")
-            self._session_status_row.set_subtitle(status.error)
+            self._session_status_pill.set_tooltip_text(status.error)
         else:
             self._session_status_pill.set_text(t("lan.status_online"))
             self._session_status_pill.add_css_class("status-pill-running")
-            self._session_status_row.set_subtitle("")
+            self._session_status_pill.set_tooltip_text(None)
 
         # Virtual IP
         ip_text = status.local_ip
         ip_display = ip_text if ip_text else t("lan.ip_pending")
         self._session_ip_row.set_subtitle(ip_display)
-        self._copy_ip_btn.set_sensitive(bool(ip_text))
         self._hero_ip_label.set_text(ip_display)
         self._hero_copy_ip_btn.set_sensitive(bool(ip_text))
 
         # Mode & Room
         mode_val = status.mode or (cfg.mode if cfg is not None else "")
-        self._session_mode_row.set_subtitle(self._mode_label(mode_val))
+        self._hero_mode_chip.set_text(self._mode_label(mode_val))
+        self._hero_mode_chip.set_visible(bool(mode_val))
 
         room_val = status.room_name or (cfg.room_name if cfg is not None else "")
         room_display = room_val if room_val else t("lan.room_unnamed")
-        self._session_room_row.set_subtitle(room_display)
         self._hero_room_label.set_text(room_display)
 
         # Invite & Windows export availability
         has_cfg = cfg is not None
-        self._copy_invite_btn.set_sensitive(has_cfg)
-        self._export_toml_btn.set_sensitive(has_cfg)
         self._hero_copy_invite_btn.set_sensitive(has_cfg)
         self._hero_export_toml_btn.set_sensitive(has_cfg)
-        self._copy_invite_row.set_subtitle(
-            t("lan.copy_invite_sub") if has_cfg else t("lan.invite_unavailable")
-        )
 
         # Peers list & saved rooms
         self._render_peers(status.peers)
@@ -1308,7 +1251,7 @@ class LanView(Gtk.Box):
             self._peer_rows.append(row)
 
     def _on_copy_ip(self, _btn: Gtk.Button) -> None:
-        ip_text = self._session_ip_row.get_subtitle() or ""
+        ip_text = self._hero_ip_label.get_text() or ""
         if not ip_text or ip_text == t("lan.ip_pending"):
             return
         self._copy_clipboard(ip_text)

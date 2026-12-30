@@ -245,8 +245,11 @@ def test_main_window_empty_and_populated_autosave(
     assert win2._header_left_stack.get_visible_child_name() == "detail"
     assert win2._hero_title.get_text() == "Demo Game"
     assert win2._gfx_expander.get_expanded() is False
-    assert win2._prefix_expander.get_expanded() is False
     assert win2._launch_expander.get_expanded() is False
+    assert win2._launch_expander.get_title() == t("group.prefix_launch")
+    assert not hasattr(win2, "_prefix_expander")
+    assert win2.lookup_action("hero-winecfg") is not None
+    assert win2.lookup_action("hero-clone-prefix") is not None
 
     # Changing a primary control auto-saves to games.json
     win2._vkd3d_switch.set_active(True)
@@ -655,6 +658,9 @@ def test_lan_dialog_states_and_lifecycle(
         time.sleep(0.01)
 
     assert dlg_active._main_stack.get_visible_child_name() == "active"
+    assert dlg_active._hero_room_label.get_text() == cfg.room_name
+    assert dlg_active._hero_ip_label.get_text() == cfg.host_ip
+    assert dlg_active._hero_mode_chip.get_visible() is True
     assert dlg_active._session_ip_row.get_subtitle() == cfg.host_ip
     assert len(dlg_active._peer_rows) == 2
     assert dlg_active._poll_source_id != 0
@@ -1834,13 +1840,15 @@ def test_main_window_view_stack_tabs_and_attention_indicators(
     assert win._view_stack.get_visible_child_name() == "lan"
     assert win._header_left_stack.get_visible_child_name() == "lan"
 
-    # LAN connected status sets needs_attention + header pill
+    # LAN header pill is hidden when offline, visible only when connected
+    assert win._lan_header_pill.get_visible() is False
     win._apply_lan_ui(True)
     assert win._lan_page.get_needs_attention() is True
+    assert win._lan_header_pill.get_visible() is True
     assert win._lan_header_pill.get_text() == t("lan.status_online_short")
     win._apply_lan_ui(False)
     assert win._lan_page.get_needs_attention() is False
-    assert win._lan_header_pill.get_text() == t("lan.status_offline_short")
+    assert win._lan_header_pill.get_visible() is False
 
     # Switch to Runtimes via open_runtime_dialog()
     rt_view = win.open_runtime_dialog()
@@ -1848,12 +1856,15 @@ def test_main_window_view_stack_tabs_and_attention_indicators(
     assert isinstance(rt_view, RuntimeView)
     assert win._view_stack.get_visible_child_name() == "runtimes"
     assert win._header_left_stack.get_visible_child_name() == "runtimes"
+    assert rt_view._sys_group.get_visible() is True
 
-    # Installing Wine clears runtimes needs_attention
+    # Installing Wine clears runtimes needs_attention and hides System Wine group when absent
     _create_fake_managed_wine(paths)
     win._refresh_runners()
+    rt_view.refresh()
     _drain_main_loop()
     assert win._runtimes_page.get_needs_attention() is False
+    assert rt_view._sys_group.get_visible() is False
 
     # Switch back to Library via show_tab()
     win.show_tab("library")
@@ -1911,14 +1922,39 @@ def test_main_window_library_grid_list_favorites_filter_sort_notes_and_detail(
     win = MainWindow(app, paths)
     _drain_main_loop()
 
-    # Default Grid view, sorted by name
+    # Default Grid view, sorted by name, Sort-only header popover
+    from gi.repository import Adw  # type: ignore[import-not-found]
+
     assert win._library_stack.get_visible_child_name() == "games"
     assert win._view_mode_stack.get_visible_child_name() == "grid"
+    assert win._filter_btn.get_tooltip_text() == t("library.sort_tooltip")
+    assert set(win._popover_sort_btns.keys()) == {"name", "recent"}
+    assert not hasattr(win, "_popover_filter_btns")
     assert [g.id for g in win._filtered_sorted_games()] == [
         "alpha-quest",
         "mid-runner",
         "zelda-clone",
     ]
+
+    # Calm tonal Play buttons on card & list row (no suggested-action, start icon)
+    alpha_card = win._game_cards["alpha-quest"]
+    alpha_row = win._game_list_rows["alpha-quest"]
+    assert not alpha_card._play_btn.has_css_class("suggested-action")
+    assert not alpha_card._play_btn.has_css_class("destructive-action")
+    card_content = alpha_card._play_btn.get_child()
+    assert isinstance(card_content, Adw.ButtonContent)
+    assert card_content.get_icon_name() == "media-playback-start-symbolic"
+    assert not alpha_row._play_btn.has_css_class("suggested-action")
+    row_content = alpha_row._play_btn.get_child()
+    assert isinstance(row_content, Adw.ButtonContent)
+    assert row_content.get_icon_name() == "media-playback-start-symbolic"
+
+    # Busy state disables Play button and restores icon content when cleared
+    alpha_card.set_play_busy(t("action.starting"))
+    assert alpha_card._play_btn.get_sensitive() is False
+    alpha_card.set_play_busy(None)
+    assert alpha_card._play_btn.get_sensitive() is True
+    assert isinstance(alpha_card._play_btn.get_child(), Adw.ButtonContent)
 
     # Toggle Grid -> List and persist to games.json
     win._on_toggle_view_mode(win._view_mode_btn)
@@ -1962,6 +1998,16 @@ def test_main_window_library_grid_list_favorites_filter_sort_notes_and_detail(
     _drain_main_loop()
     assert win._library_stack.get_visible_child_name() == "games"
     assert list(win._game_cards.keys()) == ["zelda-clone"]
+    zelda_card = win._game_cards["zelda-clone"]
+    zelda_row = win._game_list_rows["zelda-clone"]
+    assert zelda_card._play_btn.has_css_class("destructive-action")
+    zelda_card_content = zelda_card._play_btn.get_child()
+    assert isinstance(zelda_card_content, Adw.ButtonContent)
+    assert zelda_card_content.get_icon_name() == "media-playback-stop-symbolic"
+    assert zelda_row._play_btn.has_css_class("destructive-action")
+    zelda_row_content = zelda_row._play_btn.get_child()
+    assert isinstance(zelda_row_content, Adw.ButtonContent)
+    assert zelda_row_content.get_icon_name() == "media-playback-stop-symbolic"
 
     # Reset filter to all and open Game Detail
     win.set_library_filter("all")
@@ -1969,17 +2015,30 @@ def test_main_window_library_grid_list_favorites_filter_sort_notes_and_detail(
     _drain_main_loop()
     assert win._library_nav.get_visible_page() is win._detail_nav_page
     assert win._header_left_stack.get_visible_child_name() == "detail"
+    assert win._play_stop_btn.has_css_class("suggested-action")
     assert win._hero_last_played_lbl.get_visible() is True
     assert "2026-05-01" in win._hero_last_played_lbl.get_text()
+    assert win._hero_notes_lbl.get_visible() is False
 
-    # Edit notes and pop back to library (flushes debounced save immediately)
+    # Edit notes -> updates .notes-banner live, and pop back flushes debounced save
     win._notes_entry.set_text("Use -opengl for co-op")
     _drain_main_loop()
+    assert win._hero_notes_lbl.get_visible() is True
+    assert win._hero_notes_lbl.get_text() == "Use -opengl for co-op"
     win._on_back_to_library()
     _drain_main_loop()
     assert win._library_nav.get_visible_page() is win._overview_nav_page
     assert win._header_left_stack.get_visible_child_name() == "library"
     assert load_config(paths).games["mid-runner"].notes == "Use -opengl for co-op"
+
+    # Re-opening detail shows persisted notes banner, clearing hides it
+    win.open_game_detail("mid-runner")
+    _drain_main_loop()
+    assert win._hero_notes_lbl.get_visible() is True
+    assert win._hero_notes_lbl.get_text() == "Use -opengl for co-op"
+    win._notes_entry.set_text("   ")
+    _drain_main_loop()
+    assert win._hero_notes_lbl.get_visible() is False
 
     win.destroy()
     _drain_main_loop()
@@ -2032,3 +2091,79 @@ def test_main_window_theme_switching_and_shortcuts_en_ru(tmp_path: Path) -> None
 
     win.destroy()
     _drain_main_loop()
+
+
+@requires_gtk
+def test_main_window_narrow_responsive_no_overflow_warnings(tmp_path: Path) -> None:
+    from gi.repository import GLib, Gtk  # type: ignore[import-not-found]
+
+    from vitrine.ui.app import VitrineApp
+    from vitrine.ui.main_window import MainWindow
+
+    paths = _make_paths(tmp_path)
+    _create_fake_managed_wine(paths)
+    for idx in range(4):
+        game = GameEntry(
+            id=f"narrow-game-{idx}",
+            name=f"Long Title Game Edition {idx}",
+            exe="/tmp/game.exe",
+            workdir="/tmp",
+            prefix=f"narrow-game-{idx}",
+            notes="Helpful launch notes for narrow viewport testing",
+        )
+        update_config(paths, lambda c, g=game: c.games.__setitem__(g.id, g))
+
+    adw_warnings: list[str] = []
+
+    def _on_adw_log(_domain: str, _level: int, message: str) -> None:
+        adw_warnings.append(message)
+
+    handler_id = GLib.log_set_handler(
+        "Adwaita",
+        GLib.LogLevelFlags.LEVEL_WARNING | GLib.LogLevelFlags.LEVEL_CRITICAL,
+        _on_adw_log,
+    )
+    try:
+        for lang in ("en", "ru"):
+            set_language(lang)
+            app = VitrineApp(paths)
+            win = MainWindow(app, paths)
+            assert win._game_grid.get_min_children_per_line() == 1
+            win.set_default_size(560, 720)
+            win.present()
+            _drain_main_loop(40)
+
+            # Simulate narrow breakpoint active state and verify min width fits 560px
+            win._header_bar.set_title_widget(win._narrow_title)
+            win._switcher_bar.set_reveal(True)
+            win._hero_card.set_orientation(Gtk.Orientation.VERTICAL)
+            _drain_main_loop(20)
+
+            grid_min, *_ = win._toast_overlay.measure(Gtk.Orientation.HORIZONTAL, -1)
+            assert grid_min <= 560, f"[{lang}] Library grid min width {grid_min} > 560"
+
+            win.set_library_view("list")
+            _drain_main_loop(20)
+            list_min, *_ = win._toast_overlay.measure(Gtk.Orientation.HORIZONTAL, -1)
+            assert list_min <= 560, f"[{lang}] Library list min width {list_min} > 560"
+
+            win.open_game_detail("narrow-game-0")
+            _drain_main_loop(20)
+            detail_min, *_ = win._toast_overlay.measure(Gtk.Orientation.HORIZONTAL, -1)
+            assert detail_min <= 560, f"[{lang}] Detail min width {detail_min} > 560"
+
+            win.show_tab("runtimes")
+            _drain_main_loop(20)
+            rt_min, *_ = win._toast_overlay.measure(Gtk.Orientation.HORIZONTAL, -1)
+            assert rt_min <= 560, f"[{lang}] Runtimes min width {rt_min} > 560"
+
+            win.destroy()
+            _drain_main_loop(20)
+    finally:
+        GLib.log_remove_handler("Adwaita", handler_id)
+        set_language("en")
+
+    overflow_warnings = [
+        msg for msg in adw_warnings if "exceeds" in msg or "AdwToastOverlay" in msg
+    ]
+    assert overflow_warnings == [], f"Unexpected Adwaita overflow warnings: {overflow_warnings}"

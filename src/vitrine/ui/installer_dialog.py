@@ -140,18 +140,6 @@ class InstallerDialog(Adw.Dialog):
         self._name_entry.connect("changed", self._on_name_changed)
         group.add(self._name_entry)
 
-        self._prefix_entry = Adw.EntryRow(title=t("installer.prefix_id"), use_markup=False)
-        self._prefix_entry.connect("changed", self._on_prefix_changed)
-        group.add(self._prefix_entry)
-
-        self._prefix_preview_row = Adw.ActionRow(
-            title=t("installer.prefix_preview"),
-            subtitle=str(self.paths.prefixes_dir / "game"),
-            use_markup=False,
-        )
-        self._prefix_preview_row.set_subtitle_selectable(True)
-        group.add(self._prefix_preview_row)
-
         self._vd_switch = Adw.SwitchRow(
             title=t("installer.virtual_desktop"),
             subtitle=t("installer.virtual_desktop_sub"),
@@ -160,11 +148,34 @@ class InstallerDialog(Adw.Dialog):
         self._vd_switch.set_active(cfg.settings.installer_virtual_desktop)
         group.add(self._vd_switch)
 
+        box.append(group)
+
+        adv_group = Adw.PreferencesGroup()
+        adv_expander = Adw.ExpanderRow(
+            title=t("installer.advanced_title"),
+            subtitle=t("installer.advanced_sub"),
+            expanded=False,
+            use_markup=False,
+        )
+
+        self._prefix_entry = Adw.EntryRow(title=t("installer.prefix_id"), use_markup=False)
+        self._prefix_entry.connect("changed", self._on_prefix_changed)
+        adv_expander.add_row(self._prefix_entry)
+
+        self._prefix_preview_row = Adw.ActionRow(
+            title=t("installer.prefix_preview"),
+            subtitle=str(self.paths.prefixes_dir / "game"),
+            use_markup=False,
+        )
+        self._prefix_preview_row.set_subtitle_selectable(True)
+        adv_expander.add_row(self._prefix_preview_row)
+
         self._runner_combo = Adw.ComboRow(title=t("field.runner"), use_markup=False)
         self._populate_runners()
-        group.add(self._runner_combo)
+        adv_expander.add_row(self._runner_combo)
 
-        box.append(group)
+        adv_group.add(adv_expander)
+        box.append(adv_group)
 
         self._start_btn = Gtk.Button(
             label=t("installer.start_btn"),

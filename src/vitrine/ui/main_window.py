@@ -231,6 +231,7 @@ class _GameCard(Gtk.FlowBoxChild):
 
         self._card.append(inner)
         self.set_child(self._card)
+        self._running: bool = running
         self.set_running(running)
 
     def update_game(self, game: GameEntry) -> None:
@@ -249,21 +250,32 @@ class _GameCard(Gtk.FlowBoxChild):
         self._icon = new_icon
 
     def set_running(self, running: bool) -> None:
+        self._running = running
         self._running_pill.set_visible(running)
         self._card.remove_css_class("game-card-running")
         self._play_btn.remove_css_class("suggested-action")
         self._play_btn.remove_css_class("destructive-action")
         if running:
             self._card.add_css_class("game-card-running")
-            self._play_btn.set_label(t("action.stop"))
+            self._play_btn.set_child(
+                Adw.ButtonContent(
+                    icon_name="media-playback-stop-symbolic",
+                    label=t("action.stop"),
+                )
+            )
             self._play_btn.add_css_class("destructive-action")
         else:
-            self._play_btn.set_label(t("action.play"))
-            self._play_btn.add_css_class("suggested-action")
+            self._play_btn.set_child(
+                Adw.ButtonContent(
+                    icon_name="media-playback-start-symbolic",
+                    label=t("action.play"),
+                )
+            )
 
     def set_play_busy(self, label: str | None) -> None:
         if label is None:
             self._play_btn.set_sensitive(True)
+            self.set_running(self._running)
         else:
             self._play_btn.set_sensitive(False)
             self._play_btn.set_label(label)
@@ -341,6 +353,7 @@ class _GameListRow(Gtk.ListBoxRow):
         outer.append(chevron)
 
         self.set_child(outer)
+        self._running: bool = running
         self.set_running(running)
 
     @staticmethod
@@ -361,19 +374,30 @@ class _GameListRow(Gtk.ListBoxRow):
         self._icon_box.append(self._icon)
 
     def set_running(self, running: bool) -> None:
+        self._running = running
         self._status_pill.set_visible(running)
         self._play_btn.remove_css_class("suggested-action")
         self._play_btn.remove_css_class("destructive-action")
         if running:
-            self._play_btn.set_label(t("action.stop"))
+            self._play_btn.set_child(
+                Adw.ButtonContent(
+                    icon_name="media-playback-stop-symbolic",
+                    label=t("action.stop"),
+                )
+            )
             self._play_btn.add_css_class("destructive-action")
         else:
-            self._play_btn.set_label(t("action.play"))
-            self._play_btn.add_css_class("suggested-action")
+            self._play_btn.set_child(
+                Adw.ButtonContent(
+                    icon_name="media-playback-start-symbolic",
+                    label=t("action.play"),
+                )
+            )
 
     def set_play_busy(self, label: str | None) -> None:
         if label is None:
             self._play_btn.set_sensitive(True)
+            self.set_running(self._running)
         else:
             self._play_btn.set_sensitive(False)
             self._play_btn.set_label(label)
@@ -431,7 +455,6 @@ class MainWindow(Adw.ApplicationWindow):
         self._runner_keys: list[str] = []
         self._theme_buttons: dict[str, Gtk.ToggleButton] = {}
         self._quick_filter_btns: dict[str, Gtk.ToggleButton] = {}
-        self._popover_filter_btns: dict[str, Gtk.CheckButton] = {}
         self._popover_sort_btns: dict[str, Gtk.CheckButton] = {}
 
         self._setup_actions()
@@ -477,6 +500,8 @@ class MainWindow(Adw.ApplicationWindow):
             ("open-about", lambda _a, _p: self.open_about_dialog()),
             ("hero-open-prefix", lambda _a, _p: self._on_open_prefix_folder()),
             ("hero-run-exe", lambda _a, _p: self._on_run_exe_in_prefix()),
+            ("hero-winecfg", lambda _a, _p: self._on_run_winecfg()),
+            ("hero-clone-prefix", lambda _a, _p: self._on_clone_prefix()),
             ("hero-view-log", lambda _a, _p: self._on_view_log()),
             ("hero-delete-game", lambda _a, _p: self._on_delete_game()),
         ]
@@ -526,6 +551,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Central ViewStack (created first so header switcher and bottom bar can bind to it)
         self._view_stack = Adw.ViewStack()
+        self._view_stack.set_hhomogeneous(False)
         self._view_stack.set_vexpand(True)
 
         # 1. Library tab (Adw.NavigationView: Overview -> Game Detail)
@@ -613,11 +639,12 @@ class MainWindow(Adw.ApplicationWindow):
         )
         self._toolbar_view.add_bottom_bar(self._switcher_bar)
 
-        # Responsive narrow breakpoint (<= 680sp)
+        # Responsive narrow breakpoint (<= 720sp)
         self._narrow_title = Adw.WindowTitle(title=t("app.name"))
-        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 680sp"))
+        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 720sp"))
         bp.add_setter(self._header_bar, "title-widget", self._narrow_title)
         bp.add_setter(self._switcher_bar, "reveal", True)
+        bp.add_setter(self._hero_card, "orientation", Gtk.Orientation.VERTICAL)
         self.add_breakpoint(bp)
 
         # Banners + ViewStack content
@@ -688,7 +715,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._filter_btn = Gtk.MenuButton(
             icon_name="view-sort-descending-symbolic",
-            tooltip_text=t("library.filter_tooltip"),
+            tooltip_text=t("library.sort_tooltip"),
         )
         self._filter_btn.set_popover(self._build_filter_popover())
         lib_box.append(self._filter_btn)
@@ -706,14 +733,17 @@ class MainWindow(Adw.ApplicationWindow):
         self._back_btn.connect("clicked", lambda _b: self._on_back_to_library())
         stack.add_named(self._back_btn, "detail")
 
-        # Page 3: "lan"
+        # Page 3: "lan" (wrap pill in a visible container so Gtk.Stack can switch to "lan" while offline)
+        lan_left = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, valign=Gtk.Align.CENTER)
         self._lan_header_pill = Gtk.Label(
-            label=t("lan.status_offline_short"),
+            label=t("lan.status_online_short"),
             halign=Gtk.Align.START,
             valign=Gtk.Align.CENTER,
         )
-        self._lan_header_pill.add_css_class("status-pill-stopped")
-        stack.add_named(self._lan_header_pill, "lan")
+        self._lan_header_pill.add_css_class("status-pill-running")
+        self._lan_header_pill.set_visible(False)
+        lan_left.append(self._lan_header_pill)
+        stack.add_named(lan_left, "lan")
 
         # Page 4: "runtimes"
         self._rt_header_refresh_btn = Gtk.Button(
@@ -741,27 +771,6 @@ class MainWindow(Adw.ApplicationWindow):
             margin_start=12,
             margin_end=12,
         )
-
-        flt_heading = Gtk.Label(label=t("library.filter_tooltip"), xalign=0.0)
-        flt_heading.add_css_class("dim-label")
-        flt_heading.add_css_class("caption-heading")
-        box.append(flt_heading)
-
-        first_flt: Gtk.CheckButton | None = None
-        for key in _LIBRARY_FILTERS:
-            btn = Gtk.CheckButton(label=t(f"library.filter_{key}"))
-            if first_flt is None:
-                first_flt = btn
-            else:
-                btn.set_group(first_flt)
-            if key == self._library_filter:
-                btn.set_active(True)
-            btn.connect("toggled", self._on_popover_filter_toggled, key)
-            self._popover_filter_btns[key] = btn
-            box.append(btn)
-
-        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        box.append(sep)
 
         sort_heading = Gtk.Label(label=t("library.sort_tooltip"), xalign=0.0)
         sort_heading.add_css_class("dim-label")
@@ -949,6 +958,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._library_stack = Gtk.Stack()
         self._library_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._library_stack.set_hhomogeneous(False)
         self._library_stack.set_vexpand(True)
         self._library_stack.add_named(self._build_empty_state(), "empty")
         self._library_stack.add_named(self._build_no_matches_state(), "no_matches")
@@ -1061,6 +1071,7 @@ class MainWindow(Adw.ApplicationWindow):
         # Grid / List view stack
         self._view_mode_stack = Gtk.Stack()
         self._view_mode_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._view_mode_stack.set_hhomogeneous(False)
         self._view_mode_stack.set_vexpand(True)
 
         self._game_grid = Gtk.FlowBox(
@@ -1068,7 +1079,7 @@ class MainWindow(Adw.ApplicationWindow):
             homogeneous=True,
             row_spacing=14,
             column_spacing=14,
-            min_children_per_line=2,
+            min_children_per_line=1,
             max_children_per_line=5,
             valign=Gtk.Align.START,
         )
@@ -1120,11 +1131,6 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self.set_library_filter(key)
 
-    def _on_popover_filter_toggled(self, btn: Gtk.CheckButton, key: str) -> None:
-        if self._syncing_filter or not btn.get_active():
-            return
-        self.set_library_filter(key)
-
     def _on_popover_sort_toggled(self, btn: Gtk.CheckButton, key: str) -> None:
         if self._syncing_filter or not btn.get_active():
             return
@@ -1139,9 +1145,6 @@ class MainWindow(Adw.ApplicationWindow):
             qbtn = self._quick_filter_btns.get(norm)
             if qbtn is not None and not qbtn.get_active():
                 qbtn.set_active(True)
-            pbtn = self._popover_filter_btns.get(norm)
-            if pbtn is not None and not pbtn.get_active():
-                pbtn.set_active(True)
         finally:
             self._syncing_filter = False
         self._rebuild_library_views()
@@ -1276,15 +1279,17 @@ class MainWindow(Adw.ApplicationWindow):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
 
         # ---- Rich Hero Card ----
-        hero_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
-        hero_card.add_css_class("card")
-        hero_card.add_css_class("hero-card")
+        self._hero_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        self._hero_card.add_css_class("card")
+        self._hero_card.add_css_class("hero-card")
+
+        hero_identity = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16, hexpand=True)
 
         self._hero_icon_box = Gtk.Box(valign=Gtk.Align.CENTER)
         self._hero_icon_box.add_css_class("hero-icon-well")
         self._hero_icon = make_game_icon("", pixel_size=72)
         self._hero_icon_box.append(self._hero_icon)
-        hero_card.append(self._hero_icon_box)
+        hero_identity.append(self._hero_icon_box)
 
         title_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
         title_col.set_hexpand(True)
@@ -1316,7 +1321,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._status_pill.add_css_class("status-pill-stopped")
         meta_row.append(self._status_pill)
 
-        self._hero_meta_chip = Gtk.Label(label="")
+        self._hero_meta_chip = Gtk.Label(label="", ellipsize=Pango.EllipsizeMode.END)
         self._hero_meta_chip.add_css_class("chip-pill")
         meta_row.append(self._hero_meta_chip)
         title_col.append(meta_row)
@@ -1331,7 +1336,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._hero_last_played_lbl.set_visible(False)
         title_col.append(self._hero_last_played_lbl)
 
-        hero_card.append(title_col)
+        hero_identity.append(title_col)
+        self._hero_card.append(hero_identity)
 
         actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
 
@@ -1360,10 +1366,16 @@ class MainWindow(Adw.ApplicationWindow):
         actions_box.append(quick_log_btn)
 
         hero_menu = Gio.Menu()
-        hero_menu.append(t("menu.open_prefix"), "win.hero-open-prefix")
-        hero_menu.append(t("menu.run_exe_in_prefix"), "win.hero-run-exe")
-        hero_menu.append(t("menu.view_log"), "win.hero-view-log")
-        hero_menu.append(t("menu.delete_game"), "win.hero-delete-game")
+        tools_section = Gio.Menu()
+        tools_section.append(t("menu.run_exe_in_prefix"), "win.hero-run-exe")
+        tools_section.append(t("menu.winecfg"), "win.hero-winecfg")
+        tools_section.append(t("menu.clone_prefix"), "win.hero-clone-prefix")
+        hero_menu.append_section(None, tools_section)
+
+        danger_section = Gio.Menu()
+        danger_section.append(t("menu.delete_game"), "win.hero-delete-game")
+        hero_menu.append_section(None, danger_section)
+
         hero_more_btn = Gtk.MenuButton(
             icon_name="view-more-symbolic",
             menu_model=hero_menu,
@@ -1371,8 +1383,13 @@ class MainWindow(Adw.ApplicationWindow):
         hero_more_btn.add_css_class("circular")
         actions_box.append(hero_more_btn)
 
-        hero_card.append(actions_box)
-        root.append(hero_card)
+        self._hero_card.append(actions_box)
+        root.append(self._hero_card)
+
+        self._hero_notes_lbl = Gtk.Label(xalign=0.0, wrap=True)
+        self._hero_notes_lbl.add_css_class("notes-banner")
+        self._hero_notes_lbl.set_visible(False)
+        root.append(self._hero_notes_lbl)
 
         # ---- Primary Group: Display & Engine ----
         primary_group = Adw.PreferencesGroup(title=esc(t("group.display_engine")))
@@ -1452,10 +1469,10 @@ class MainWindow(Adw.ApplicationWindow):
 
         adv_group.add(self._gfx_expander)
 
-        # 2. Prefix & Tools
-        self._prefix_expander = Adw.ExpanderRow(
-            title=t("group.prefix_tools"),
-            subtitle=t("group.prefix_tools_sub"),
+        # 2. Prefix & Launch Options
+        self._launch_expander = Adw.ExpanderRow(
+            title=t("group.prefix_launch"),
+            subtitle=t("group.prefix_launch_sub"),
             expanded=False,
             use_markup=False,
         )
@@ -1479,77 +1496,7 @@ class MainWindow(Adw.ApplicationWindow):
         copy_pfx_btn.add_css_class("flat")
         copy_pfx_btn.connect("clicked", self._on_copy_prefix_path)
         self._prefix_path_row.add_suffix(copy_pfx_btn)
-
-        open_pfx_btn = Gtk.Button(
-            icon_name="folder-open-symbolic",
-            tooltip_text=t("common.open_folder"),
-            valign=Gtk.Align.CENTER,
-        )
-        open_pfx_btn.add_css_class("flat")
-        open_pfx_btn.connect("clicked", lambda _b: self._on_open_prefix_folder())
-        self._prefix_path_row.add_suffix(open_pfx_btn)
-        self._prefix_expander.add_row(self._prefix_path_row)
-
-        winecfg_row = Adw.ActionRow(
-            title=t("tool.winecfg"),
-            subtitle=t("tool.winecfg_sub"),
-            use_markup=False,
-        )
-        winecfg_btn = Gtk.Button(label=t("common.run"), valign=Gtk.Align.CENTER)
-        winecfg_btn.connect("clicked", lambda _b: self._on_run_winecfg())
-        winecfg_row.add_suffix(winecfg_btn)
-        self._prefix_expander.add_row(winecfg_row)
-
-        run_exe_row = Adw.ActionRow(
-            title=t("tool.run_exe"),
-            subtitle=t("tool.run_exe_sub"),
-            use_markup=False,
-        )
-        run_exe_btn = Gtk.Button(label=t("common.browse"), valign=Gtk.Align.CENTER)
-        run_exe_btn.connect("clicked", lambda _b: self._on_run_exe_in_prefix())
-        run_exe_row.add_suffix(run_exe_btn)
-        self._prefix_expander.add_row(run_exe_row)
-
-        clone_row = Adw.ActionRow(
-            title=t("tool.clone_prefix"),
-            subtitle=t("tool.clone_prefix_sub"),
-            use_markup=False,
-        )
-        self._clone_btn = Gtk.Button(label=t("tool.clone_btn"), valign=Gtk.Align.CENTER)
-        self._clone_btn.connect("clicked", lambda _b: self._on_clone_prefix())
-        clone_row.add_suffix(self._clone_btn)
-        self._prefix_expander.add_row(clone_row)
-
-        log_row = Adw.ActionRow(
-            title=t("tool.view_log"),
-            subtitle=t("tool.view_log_sub"),
-            use_markup=False,
-        )
-        log_btn = Gtk.Button(label=t("common.open"), valign=Gtk.Align.CENTER)
-        log_btn.connect("clicked", lambda _b: self._on_view_log())
-        log_row.add_suffix(log_btn)
-        self._prefix_expander.add_row(log_row)
-
-        del_row = Adw.ActionRow(
-            title=t("tool.delete_game"),
-            subtitle=t("tool.delete_game_sub"),
-            use_markup=False,
-        )
-        del_btn = Gtk.Button(label=t("tool.delete_btn"), valign=Gtk.Align.CENTER)
-        del_btn.add_css_class("destructive-action")
-        del_btn.connect("clicked", lambda _b: self._on_delete_game())
-        del_row.add_suffix(del_btn)
-        self._prefix_expander.add_row(del_row)
-
-        adv_group.add(self._prefix_expander)
-
-        # 3. Launch Options
-        self._launch_expander = Adw.ExpanderRow(
-            title=t("group.launch_options"),
-            subtitle=t("group.launch_options_sub"),
-            expanded=False,
-            use_markup=False,
-        )
+        self._launch_expander.add_row(self._prefix_path_row)
 
         self._exe_entry = Adw.EntryRow(title=t("field.executable"), use_markup=False)
         self._exe_entry.connect("changed", self._on_text_setting_changed)
@@ -1596,7 +1543,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._launch_expander.add_row(self._icon_entry)
 
         self._notes_entry = Adw.EntryRow(title=t("field.notes"), use_markup=False)
-        self._notes_entry.connect("changed", self._on_text_setting_changed)
+        self._notes_entry.connect("changed", self._on_notes_changed)
         self._launch_expander.add_row(self._notes_entry)
 
         adv_group.add(self._launch_expander)
@@ -2190,8 +2137,14 @@ class MainWindow(Adw.ApplicationWindow):
             self._env_entry.set_text(format_env_string(game.env))
             self._icon_entry.set_text(game.icon)
             self._notes_entry.set_text(game.notes)
+            self._apply_notes_ui(game.notes)
         finally:
             self._loading_game = False
+
+    def _apply_notes_ui(self, notes: str) -> None:
+        text = notes.strip()
+        self._hero_notes_lbl.set_text(text)
+        self._hero_notes_lbl.set_visible(bool(text))
 
     def _apply_last_played_ui(self, iso_str: str) -> None:
         formatted = format_last_played(iso_str)
@@ -2274,6 +2227,12 @@ class MainWindow(Adw.ApplicationWindow):
         if self._loading_game:
             return
         self._save_current_game()
+
+    def _on_notes_changed(self, *_args: object) -> None:
+        if self._loading_game:
+            return
+        self._apply_notes_ui(self._notes_entry.get_text())
+        self._on_text_setting_changed()
 
     def _on_text_setting_changed(self, *_args: object) -> None:
         if self._loading_game:
@@ -2596,7 +2555,9 @@ class MainWindow(Adw.ApplicationWindow):
             self.show_toast(t("toast.clone_running"))
             return
 
-        self._clone_btn.set_sensitive(False)
+        clone_act = self.lookup_action("hero-clone-prefix")
+        if isinstance(clone_act, Gio.SimpleAction):
+            clone_act.set_enabled(False)
 
         def _work() -> GameEntry:
             cfg = load_config(self.paths)
@@ -2646,14 +2607,16 @@ class MainWindow(Adw.ApplicationWindow):
         def _done(cloned: GameEntry) -> None:
             if self._destroyed:
                 return
-            self._clone_btn.set_sensitive(True)
+            if isinstance(clone_act, Gio.SimpleAction):
+                clone_act.set_enabled(True)
             self._reload_library(select_id=cloned.id)
             self.show_toast(t("toast.cloned", name=cloned.name))
 
         def _err(exc: Exception) -> None:
             if self._destroyed:
                 return
-            self._clone_btn.set_sensitive(True)
+            if isinstance(clone_act, Gio.SimpleAction):
+                clone_act.set_enabled(True)
             self.show_toast(t("toast.clone_failed", error=str(exc)))
 
         run_in_thread(_work, on_done=_done, on_error=_err)
@@ -2778,9 +2741,9 @@ class MainWindow(Adw.ApplicationWindow):
         if connected:
             pill.set_text(t("lan.status_online_short"))
             pill.add_css_class("status-pill-running")
+            pill.set_visible(True)
         else:
-            pill.set_text(t("lan.status_offline_short"))
-            pill.add_css_class("status-pill-stopped")
+            pill.set_visible(False)
 
     def _refresh_lan_status_async(self) -> None:
         def _work() -> LanStatus:

@@ -106,6 +106,7 @@ class RuntimeView(Gtk.Box):
 
         # System Wine status section
         sys_group = Adw.PreferencesGroup(title=esc(t("runtimes.system_group")))
+        self._sys_group = sys_group
         sys_wine = shutil.which("wine")
         sys_row = Adw.ActionRow(
             title=t("runner.system"),
@@ -175,7 +176,10 @@ class RuntimeView(Gtk.Box):
         return card
 
     def _refresh_summary(self) -> None:
-        wine_ready = bool(self.manager.list_installed("wine") or shutil.which("wine"))
+        has_sys_wine = bool(shutil.which("wine"))
+        has_managed_wine = bool(self.manager.list_installed("wine"))
+        wine_ready = has_managed_wine or has_sys_wine
+        self._sys_group.set_visible(has_sys_wine or not has_managed_wine)
         self._summary_icon.set_from_icon_name(
             "object-select-symbolic" if wine_ready else "dialog-warning-symbolic"
         )

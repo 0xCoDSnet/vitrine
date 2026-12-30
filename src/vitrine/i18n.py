@@ -48,7 +48,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu.preferences": "Preferences",
         "menu.about": "About Vitrine",
         "menu.open_prefix": "Open Prefix Folder",
+        "menu.winecfg": "Wine Configuration (winecfg)",
         "menu.run_exe_in_prefix": "Run .exe in Prefix",
+        "menu.clone_prefix": "Clone Prefix (CoW)",
         "menu.view_log": "View Log",
         "menu.delete_game": "Delete Game…",
         # Banner & empty state
@@ -150,6 +152,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tool.delete_game_sub": "Remove from library or delete prefix files",
         "tool.delete_btn": "Delete Game…",
         # Advanced group 3: Launch Options
+        "group.prefix_launch": "Prefix & Launch Options",
+        "group.prefix_launch_sub": "Prefix folder, executable, arguments, environment, icon, notes",
         "group.launch_options": "Launch Options",
         "group.launch_options_sub": "Executable, working directory, arguments, environment, icon",
         "field.executable": "Executable",
@@ -190,6 +194,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "installer.game_name": "Game Name",
         "installer.prefix_id": "Prefix ID",
         "installer.prefix_preview": "Prefix Directory",
+        "installer.advanced_title": "Advanced Options",
+        "installer.advanced_sub": "Prefix ID, folder, and Wine runner",
         "installer.virtual_desktop": "Run installer in Virtual Desktop (1280×720)",
         "installer.virtual_desktop_sub": "Prevents fullscreen installer glitches on Wayland",
         "installer.start_btn": "Start Installation",
@@ -259,6 +265,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "add_game.details_group": "Game Details",
         "add_game.exe_row": "Game Executable (.exe)",
         "add_game.workdir_row": "Working Directory",
+        "add_game.advanced_sub": "Prefix ID, working directory, and Wine runner",
         "add_game.add_btn": "Add Game",
         "add_game.missing_fields": "Select an executable and enter a game name",
         # Delete Game dialog
@@ -520,7 +527,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu.preferences": "Настройки",
         "menu.about": "О Vitrine",
         "menu.open_prefix": "Открыть папку префикса",
+        "menu.winecfg": "Настройка Wine (winecfg)",
         "menu.run_exe_in_prefix": "Запустить .exe в префиксе",
+        "menu.clone_prefix": "Клонировать префикс (CoW)",
         "menu.view_log": "Посмотреть лог",
         "menu.delete_game": "Удалить игру…",
         # Banner & empty state
@@ -622,6 +631,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tool.delete_game_sub": "Убрать из библиотеки или удалить префикс",
         "tool.delete_btn": "Удалить игру…",
         # Advanced group 3: Launch Options
+        "group.prefix_launch": "Префикс и параметры запуска",
+        "group.prefix_launch_sub": "Папка префикса, файл, аргументы, окружение, иконка, заметки",
         "group.launch_options": "Параметры запуска",
         "group.launch_options_sub": "Исполняемый файл, рабочая папка, аргументы, окружение, иконка",
         "field.executable": "Исполняемый файл",
@@ -662,6 +673,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "installer.game_name": "Название игры",
         "installer.prefix_id": "ID префикса",
         "installer.prefix_preview": "Папка префикса",
+        "installer.advanced_title": "Дополнительно",
+        "installer.advanced_sub": "ID префикса, папка и раннер Wine",
         "installer.virtual_desktop": "Запускать установщик в виртуальном столе (1280×720)",
         "installer.virtual_desktop_sub": "Защищает от проблем с полноэкранными установщиками в Wayland",
         "installer.start_btn": "Начать установку",
@@ -731,6 +744,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "add_game.details_group": "Сведения об игре",
         "add_game.exe_row": "Исполняемый файл (.exe)",
         "add_game.workdir_row": "Рабочая папка",
+        "add_game.advanced_sub": "ID префикса, рабочая папка и раннер Wine",
         "add_game.add_btn": "Добавить игру",
         "add_game.missing_fields": "Выберите исполняемый файл и введите название игры",
         # Delete Game dialog
