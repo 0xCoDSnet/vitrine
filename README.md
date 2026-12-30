@@ -14,6 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
+  <a href="https://github.com/0xCoDSnet/vitrine/actions/workflows/ci.yml"><img src="https://github.com/0xCoDSnet/vitrine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-3776ab.svg" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/UI-GTK4%20%2B%20Libadwaita-4a86cf.svg" alt="GTK4 + Libadwaita">
 </p>
@@ -24,8 +25,10 @@
 
 Vitrine keeps Windows games on Linux simple and inspectable:
 
+- **GNOME HIG interface**: Unified **Library**, **Virtual LAN**, and **Runtimes** navigation (`Adw.ViewSwitcher`) with adaptive bottom bar, inline **System / Light / Dark** appearance switcher, and keyboard shortcuts (`Ctrl+I`, `Ctrl+N`, `Ctrl+F`, `Ctrl+1/2/3`, `Ctrl+,`, `Ctrl+?` / `F1`).
+- **Flexible game library**: Switch between **Grid** and **List** views with 1-click **Play / Stop**, **Favorites**, filtering (`All Games`, `Favorites`, `Running`), sorting (`Sort by Name`, `Recently Played`), per-game notes, last-played tracking, and drag-and-drop `.exe` / `.msi` installation.
 - **Transparent prefixes**: One plain `games.json` index and one isolated `drive_c` directory per game, with Wine's home-folder symlinks (`Documents`, `Desktop`, `Downloads`, etc.) replaced by local prefix directories.
-- **One-flow installer wizard**: Open any `.exe` or `.msi` directly with `vitrine setup.exe`. Vitrine initializes a Win64 prefix, runs the installer (with an optional Wine virtual desktop), snapshots new files, parses `.lnk` shortcuts, extracts PE icons, and ranks the launch candidate.
+- **One-flow installer wizard**: Open any `.exe` or `.msi` directly with `vitrine setup.exe` (or drag-and-drop into the library). Vitrine initializes a Win64 prefix, runs the installer (with an optional Wine virtual desktop), snapshots new files, parses `.lnk` shortcuts, extracts PE icons, and ranks the launch candidate.
 - **Controls right on screen**: Switch window mode (`windowed`, `virtual_desktop`, `fullscreen`), resolution, renderer (`dxvk`, `opengl`, `wined3d`), VKD3D-Proton, Wayland/XWayland driver, VSync, DXVK HUD, and FPS cap (`dxvk.maxFrameRate` / `d3d9.maxFrameRate` / `dxgi.maxFrameRate`) per game without hunting through Wine registry keys.
 - **One-click setup & automatic updates**: Click **Set Up Automatically** to install Wine + DXVK in one step. Vitrine checks GitHub Releases automatically, silently updates idle runtimes, and updates user-space installs in one click with fail-closed SHA-256 verification, Python AST validation, and atomic rollback.
 - **Built-in P2P Virtual LAN (EasyTier)**: Play classic LAN games with friends over an encrypted virtual subnet (`100.120.x.0/24`). EasyTier downloads automatically on first use, **Auto** mode picks direct P2P or E2EE relay automatically (with *Friend-Host*, *Own VPS*, and *Community Fallback* in collapsed Advanced Settings), **My Rooms** lets you switch saved rooms in 1 click (1 active room at a time), and 1-click `CAP_NET_ADMIN` setup removes password prompts. Includes `.toml` export for friends on Windows using EasyTier GUI.
@@ -35,9 +38,19 @@ Use Vitrine when you want a fast, native GTK4 launcher for standalone Windows in
 
 ## Screenshots
 
-| Library View | Installer Wizard | Runtime Manager |
-| :---: | :---: | :---: |
-| ![Vitrine Library](docs/screenshots/library.png) | ![Vitrine Installer Wizard](docs/screenshots/installer.png) | ![Vitrine Runtime Manager](docs/screenshots/runtimes.png) |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/library-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/library.png">
+    <img alt="Vitrine Library" src="docs/screenshots/library.png">
+  </picture>
+</p>
+
+| Game Detail | Virtual LAN |
+| :---: | :---: |
+| ![Vitrine Game Detail](docs/screenshots/game-detail.png) | ![Vitrine Virtual LAN](docs/screenshots/lan.png) |
+| **Runtime Manager** | **Installer Wizard** |
+| ![Vitrine Runtime Manager](docs/screenshots/runtimes.png) | ![Vitrine Installer Wizard](docs/screenshots/installer.png) |
 
 ## Installation
 
@@ -129,7 +142,7 @@ vitrine [OPTIONS] [COMMAND]
 
 ## P2P Virtual LAN (EasyTier)
 
-Open **Virtual LAN (P2P)** from the headerbar (or use `vitrine lan ...`) to play LAN-capable games with friends:
+Open the **Virtual LAN** tab in the headerbar switcher (or press `Ctrl+2`, or use `vitrine lan ...`) to play LAN-capable games with friends:
 
 - **Zero-barrier Auto Mode**: EasyTier downloads automatically on first room creation or join. The default **Auto** mode probes IPv6/STUN/UPnP and picks direct P2P (*Friend-Host*) when reachable, uses your saved relay if configured, or automatically selects the fastest live public E2EE community node behind NAT/CGNAT (with anti-SSRF public-IP pinning; disable via `--no-public-relay` in CLI). Manual modes (*Friend-Host*, *Own VPS / Relay*, *Community Relay*), custom ports, and reachability diagnostics live inside collapsed **Advanced Settings**.
 - **My Rooms (1-click switching)**: Created and joined rooms are saved locally in `0600` `lan_rooms.json`. Switch between saved rooms with one click (only one room stays active at a time so Wine UDP broadcasts never conflict), copy invites, export Windows `.toml`, or remove rooms.
@@ -156,6 +169,11 @@ By default Vitrine follows the XDG Base Directory specification. Passing `--root
 - **v0.1**: Managed `Kron4ek/Wine-Builds` & system Wine runners, DXVK / VKD3D-Proton runtime manager, guided `.exe`/`.msi` installer wizard, isolated prefixes, per-game display and frame-cap controls, CLI, `.deb`/`.rpm`/`.pkg.tar.zst` packages.
 - **v0.2** (current): EasyTier P2P Virtual LAN (saved rooms, Auto mode, Windows `.toml` export, 1-click `CAP_NET_ADMIN`), safe automatic updates (fail-closed SHA-256 + atomic rollback), 1-click Wine + DXVK setup, and Runtime Manager hardening.
 - **v0.3** (planned): `umu-run` + GE-Proton runner backend (`UmuProtonRunner`), Flatpak packaging, and controller / GameMode integration.
+
+## Security & Contributing
+
+- **Security**: See [SECURITY.md](SECURITY.md) for the security model, trust boundaries, and private vulnerability reporting instructions.
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, test commands, and design rules.
 
 ## License
 

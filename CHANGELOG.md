@@ -4,6 +4,26 @@ All notable changes to Vitrine are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Library organization & personalization (`vitrine.core.config`, `vitrine.ui.main_window`)**:
+  - Backwards-compatible schema v1 `AppSettings` fields (`theme`, `library_view`) and `GameEntry` fields (`favorite`, `last_played`).
+  - Library Grid and List views with 1-click Play/Stop, Favorites toggling, filtering (`All Games`, `Favorites`, `Running`), sorting (`Sort by Name`, `Recently Played`), last-played timestamps, per-game notes, and drag-and-drop `.exe`/`.msi` installation.
+- **Appearance & keyboard shortcuts (`vitrine.ui`)**:
+  - Inline `System` / `Light` / `Dark` theme switcher in the primary menu and `PreferencesDialog` (`General` tab alongside `Storage` tab).
+  - `Gtk.ShortcutsWindow` (`Ctrl+?` / `F1`) and global keyboard accelerators (`Ctrl+1/2/3`, `Ctrl+I`, `Ctrl+N`, `Ctrl+F`, `Ctrl+,`, `Ctrl+Q`).
+- **Open-source repository hygiene**:
+  - Added `SECURITY.md`, `.github/ISSUE_TEMPLATE/` forms, `.github/PULL_REQUEST_TEMPLATE.md`, refreshed `docs/screenshots/`, and AppStream `<screenshots>` metadata.
+
+### Changed
+
+- **GNOME HIG UI/UX redesign (`vitrine.ui`)**:
+  - Replaced separate headerbar modal launches with a unified `Adw.ViewStack` (`Library`, `Virtual LAN`, `Runtimes`), `Adw.ViewSwitcher`, and responsive narrow-width `Adw.ViewSwitcherBar` via `Adw.Breakpoint`.
+  - Moved the Library from a sidebar/detail split into an `Adw.NavigationView` (Grid/List overview -> Game Detail page).
+  - Refactored `lan_dialog.py` and `runtime_dialog.py` into embedded `LanView` and `RuntimeView` tabs while keeping `LanDialog` and `RuntimeDialog` wrappers for compatibility.
+
 ## [0.2.3] - 2026-12-30
 
 ### Fixed

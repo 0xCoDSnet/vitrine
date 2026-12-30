@@ -22,9 +22,37 @@
       <li>Isolated per-game Wine prefixes without symlinks to home directories</li>
       <li>Guided .exe and .msi installer wizard with automatic .lnk and .exe detection</li>
       <li>Per-game window mode, resolution, DXVK/VKD3D-Proton, VSync, and FPS cap settings</li>
-      <li>Built-in Wine, DXVK, and VKD3D-Proton runtime manager with SHA-256 verification</li>
+      <li>Light and Dark themes with Grid and List library views, favorites, and search</li>
+      <li>Built-in P2P Virtual LAN rooms powered by EasyTier with Windows .toml export</li>
+      <li>Built-in Wine, DXVK, VKD3D-Proton, and EasyTier runtime manager with automatic updates and SHA-256 verification</li>
     </ul>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/0xCoDSnet/vitrine/main/docs/screenshots/library.png</image>
+      <caption>Game library grid view in light theme</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/0xCoDSnet/vitrine/main/docs/screenshots/library-dark.png</image>
+      <caption>Game library grid view in dark theme</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/0xCoDSnet/vitrine/main/docs/screenshots/game-detail.png</image>
+      <caption>Per-game display, renderer, and prefix controls</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/0xCoDSnet/vitrine/main/docs/screenshots/lan.png</image>
+      <caption>Built-in P2P Virtual LAN rooms powered by EasyTier</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/0xCoDSnet/vitrine/main/docs/screenshots/runtimes.png</image>
+      <caption>Wine, DXVK, VKD3D-Proton, and EasyTier runtime manager</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/0xCoDSnet/vitrine/main/docs/screenshots/installer.png</image>
+      <caption>Guided Windows .exe and .msi installer wizard</caption>
+    </screenshot>
+  </screenshots>
   <launchable type="desktop-id">io.github._0xcodsnet.Vitrine.desktop</launchable>
   <url type="homepage">https://github.com/0xCoDSnet/vitrine</url>
   <url type="bugtracker">https://github.com/0xCoDSnet/vitrine/issues</url>

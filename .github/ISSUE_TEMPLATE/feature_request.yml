@@ -1,0 +1,27 @@
+name: Feature Request
+description: Propose a new feature or workflow improvement for Vitrine
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or limitation does this address? Note that Vitrine targets zero pip runtime dependencies (Python 3.11+ stdlib + GTK4/Libadwaita).
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI, UI, or runner behavior you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds, existing CLI flags, or alternative designs you considered.
+    validations:
+      required: false
