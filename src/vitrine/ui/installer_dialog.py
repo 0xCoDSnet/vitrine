@@ -98,6 +98,14 @@ class InstallerDialog(Adw.Dialog):
         toolbar = Adw.ToolbarView()
 
         header = Adw.HeaderBar()
+        header.set_show_start_title_buttons(False)
+        header.set_show_end_title_buttons(False)
+        header.set_title_widget(
+            Adw.WindowTitle(
+                title=t("installer.title"),
+                subtitle=t("installer.step_counter", step=1, total=3),
+            )
+        )
         cancel_btn = Gtk.Button(label=t("common.cancel"))
         cancel_btn.connect("clicked", lambda _b: self.close())
         header.pack_start(cancel_btn)
@@ -132,18 +140,6 @@ class InstallerDialog(Adw.Dialog):
         self._name_entry.connect("changed", self._on_name_changed)
         group.add(self._name_entry)
 
-        self._prefix_entry = Adw.EntryRow(title=t("installer.prefix_id"), use_markup=False)
-        self._prefix_entry.connect("changed", self._on_prefix_changed)
-        group.add(self._prefix_entry)
-
-        self._prefix_preview_row = Adw.ActionRow(
-            title=t("installer.prefix_preview"),
-            subtitle=str(self.paths.prefixes_dir / "game"),
-            use_markup=False,
-        )
-        self._prefix_preview_row.set_subtitle_selectable(True)
-        group.add(self._prefix_preview_row)
-
         self._vd_switch = Adw.SwitchRow(
             title=t("installer.virtual_desktop"),
             subtitle=t("installer.virtual_desktop_sub"),
@@ -152,11 +148,34 @@ class InstallerDialog(Adw.Dialog):
         self._vd_switch.set_active(cfg.settings.installer_virtual_desktop)
         group.add(self._vd_switch)
 
+        box.append(group)
+
+        adv_group = Adw.PreferencesGroup()
+        adv_expander = Adw.ExpanderRow(
+            title=t("installer.advanced_title"),
+            subtitle=t("installer.advanced_sub"),
+            expanded=False,
+            use_markup=False,
+        )
+
+        self._prefix_entry = Adw.EntryRow(title=t("installer.prefix_id"), use_markup=False)
+        self._prefix_entry.connect("changed", self._on_prefix_changed)
+        adv_expander.add_row(self._prefix_entry)
+
+        self._prefix_preview_row = Adw.ActionRow(
+            title=t("installer.prefix_preview"),
+            subtitle=str(self.paths.prefixes_dir / "game"),
+            use_markup=False,
+        )
+        self._prefix_preview_row.set_subtitle_selectable(True)
+        adv_expander.add_row(self._prefix_preview_row)
+
         self._runner_combo = Adw.ComboRow(title=t("field.runner"), use_markup=False)
         self._populate_runners()
-        group.add(self._runner_combo)
+        adv_expander.add_row(self._runner_combo)
 
-        box.append(group)
+        adv_group.add(adv_expander)
+        box.append(adv_group)
 
         self._start_btn = Gtk.Button(
             label=t("installer.start_btn"),
@@ -239,6 +258,14 @@ class InstallerDialog(Adw.Dialog):
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
         header.set_show_back_button(False)
+        header.set_show_start_title_buttons(False)
+        header.set_show_end_title_buttons(False)
+        header.set_title_widget(
+            Adw.WindowTitle(
+                title=t("installer.page_running"),
+                subtitle=t("installer.step_counter", step=2, total=3),
+            )
+        )
         toolbar.add_top_bar(header)
 
         box = Gtk.Box(
@@ -424,6 +451,14 @@ class InstallerDialog(Adw.Dialog):
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
         header.set_show_back_button(False)
+        header.set_show_start_title_buttons(False)
+        header.set_show_end_title_buttons(False)
+        header.set_title_widget(
+            Adw.WindowTitle(
+                title=t("installer.page_confirm"),
+                subtitle=t("installer.step_counter", step=3, total=3),
+            )
+        )
         cancel_btn = Gtk.Button(label=t("common.cancel"))
         cancel_btn.connect("clicked", lambda _b: self.close())
         header.pack_start(cancel_btn)

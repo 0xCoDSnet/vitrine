@@ -13,6 +13,7 @@ from gi.repository import Adw, Gtk, Pango
 
 from vitrine import __version__
 from vitrine.core.config import (
+    THEMES,
     WINDOW_MODES,
     GameEntry,
     InvalidIdError,
@@ -32,6 +33,7 @@ from vitrine.i18n import set_language, t
 from vitrine.installer.pe_icon import extract_icon_from_pe
 from vitrine.runners.base import RunnerRegistry
 from vitrine.ui import (
+    apply_color_scheme,
     build_file_filter,
     choose_file,
     choose_folder,
@@ -117,10 +119,20 @@ class AddGameDialog(Adw.Dialog):
         self._name_entry.connect("changed", self._on_name_changed)
         group.add(self._name_entry)
 
+        box.append(group)
+
+        adv_group = Adw.PreferencesGroup()
+        adv_expander = Adw.ExpanderRow(
+            title=t("installer.advanced_title"),
+            subtitle=t("add_game.advanced_sub"),
+            expanded=False,
+            use_markup=False,
+        )
+
         # Prefix ID
         self._prefix_entry = Adw.EntryRow(title=t("installer.prefix_id"), use_markup=False)
         self._prefix_entry.connect("changed", self._on_prefix_changed)
-        group.add(self._prefix_entry)
+        adv_expander.add_row(self._prefix_entry)
 
         # Prefix Path preview
         self._prefix_preview_row = Adw.ActionRow(
@@ -129,7 +141,7 @@ class AddGameDialog(Adw.Dialog):
             use_markup=False,
         )
         self._prefix_preview_row.set_subtitle_selectable(True)
-        group.add(self._prefix_preview_row)
+        adv_expander.add_row(self._prefix_preview_row)
 
         # Working Directory
         self._workdir_row = Adw.ActionRow(
@@ -141,14 +153,15 @@ class AddGameDialog(Adw.Dialog):
         wd_btn.connect("clicked", self._on_browse_workdir)
         self._workdir_row.add_suffix(wd_btn)
         self._workdir_row.set_activatable_widget(wd_btn)
-        group.add(self._workdir_row)
+        adv_expander.add_row(self._workdir_row)
 
         # Runner selector
         self._runner_combo = Adw.ComboRow(title=t("field.runner"), use_markup=False)
         self._populate_runners()
-        group.add(self._runner_combo)
+        adv_expander.add_row(self._runner_combo)
 
-        box.append(group)
+        adv_group.add(adv_expander)
+        box.append(adv_group)
         clamp.set_child(box)
         scrolled.set_child(clamp)
         toolbar_view.set_content(scrolled)
@@ -288,7 +301,8 @@ class DeleteGameDialog(Adw.Dialog):
         toolbar_view = Adw.ToolbarView()
 
         header = Adw.HeaderBar()
-        header.set_show_end_title_buttons(True)
+        header.set_show_start_title_buttons(False)
+        header.set_show_end_title_buttons(False)
         toolbar_view.add_top_bar(header)
 
         box = Gtk.Box(
@@ -426,7 +440,10 @@ class LogViewerDialog(Adw.Dialog):
         copy_btn.connect("clicked", self._on_copy)
         header.pack_end(copy_btn)
 
-        self._open_btn = Gtk.Button(label=t("log_viewer.open_file"))
+        self._open_btn = Gtk.Button(
+            icon_name="folder-open-symbolic",
+            tooltip_text=t("log_viewer.open_file"),
+        )
         self._open_btn.connect("clicked", self._on_open_file)
         header.pack_end(self._open_btn)
 
@@ -498,7 +515,7 @@ class LogViewerDialog(Adw.Dialog):
 
 
 class PreferencesDialog(Adw.PreferencesDialog):
-    """Application preferences: language, defaults, and transparent directory paths."""
+    """Application preferences: appearance, defaults, updates, and directory paths."""
 
     def __init__(
         self,
@@ -506,15 +523,33 @@ class PreferencesDialog(Adw.PreferencesDialog):
         *,
         on_language_changed: Callable[[str], None] | None = None,
         on_check_updates: Callable[[], None] | None = None,
+        on_theme_changed: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(title=t("prefs.title"))
         self.paths = paths
         self._on_language_changed = on_language_changed
         self._on_check_updates = on_check_updates
+        self._on_theme_changed = on_theme_changed
         self._loading = True
 
         cfg = load_config(paths)
-        page = Adw.PreferencesPage()
+        general_page = Adw.PreferencesPage(
+            title=t("prefs.page_general"),
+            icon_name="preferences-system-symbolic",
+        )
+
+        # Appearance group
+        appearance_group = Adw.PreferencesGroup(title=esc(t("prefs.appearance_group")))
+        self._theme_keys = list(THEMES)
+        self._theme_combo = Adw.ComboRow(title=t("prefs.theme"), use_markup=False)
+        set_combo_options(
+            self._theme_combo,
+            [t(f"theme.{k}") for k in self._theme_keys],
+        )
+        select_combo_key(self._theme_combo, self._theme_keys, cfg.settings.theme)
+        self._theme_combo.connect("notify::selected", self._on_theme_selected)
+        appearance_group.add(self._theme_combo)
+        general_page.add(appearance_group)
 
         # General group
         general = Adw.PreferencesGroup(title=esc(t("prefs.general_group")))
@@ -548,7 +583,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self._vd_switch.connect("notify::active", self._on_vd_toggled)
         general.add(self._vd_switch)
 
-        page.add(general)
+        general_page.add(general)
 
         # Updates group
         updates_group = Adw.PreferencesGroup(title=esc(t("prefs.updates_group")))
@@ -587,7 +622,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self._version_row.add_suffix(self._check_updates_btn)
         updates_group.add(self._version_row)
 
-        page.add(updates_group)
+        general_page.add(updates_group)
 
         # Directories group
         dirs_group = Adw.PreferencesGroup(title=esc(t("prefs.dirs_group")))
@@ -603,6 +638,15 @@ class PreferencesDialog(Adw.PreferencesDialog):
                 use_markup=False,
             )
             row.set_subtitle_selectable(True)
+            copy_btn = Gtk.Button(
+                icon_name="edit-copy-symbolic",
+                tooltip_text=t("common.copy_path"),
+                valign=Gtk.Align.CENTER,
+            )
+            copy_btn.add_css_class("flat")
+            copy_btn.connect("clicked", lambda _b, d=directory: self._copy_dir(d))
+            row.add_suffix(copy_btn)
+
             open_btn = Gtk.Button(
                 icon_name="folder-open-symbolic",
                 tooltip_text=t("common.open_folder"),
@@ -613,9 +657,22 @@ class PreferencesDialog(Adw.PreferencesDialog):
             row.add_suffix(open_btn)
             dirs_group.add(row)
 
-        page.add(dirs_group)
-        self.add(page)
+        general_page.add(dirs_group)
+        self.add(general_page)
         self._loading = False
+
+    def _copy_dir(self, directory: Path) -> None:
+        copy_text_to_clipboard(self, str(directory))
+        self.add_toast(Adw.Toast(title=esc(t("common.copied"))))
+
+    def _on_theme_selected(self, _combo: Adw.ComboRow, _pspec: object) -> None:
+        if self._loading:
+            return
+        theme = selected_combo_key(self._theme_combo, self._theme_keys, "system")
+        update_config(self.paths, lambda c: setattr(c.settings, "theme", theme))
+        apply_color_scheme(theme)
+        if self._on_theme_changed is not None:
+            self._on_theme_changed(theme)
 
     def _open_dir(self, directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)

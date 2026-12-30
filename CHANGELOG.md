@@ -4,6 +4,27 @@ All notable changes to Vitrine are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-30
+
+### Added
+
+- **Library organization & personalization (`vitrine.core.config`, `vitrine.ui.main_window`)**:
+  - Backwards-compatible schema v1 `AppSettings` fields (`theme`, `library_view`) and `GameEntry` fields (`favorite`, `last_played`).
+  - Library Grid and List views with calm 1-click Play/Stop card actions, Favorites toggling, filtering (`All Games`, `Favorites`, `Running`), sorting (`Sort by Name`, `Recently Played`), last-played timestamps, inline per-game notes, and drag-and-drop `.exe`/`.msi` installation.
+- **Appearance & keyboard shortcuts (`vitrine.ui`)**:
+  - Inline `System` / `Light` / `Dark` theme switcher in the primary menu and single-page `PreferencesDialog`.
+  - `Gtk.ShortcutsWindow` (`Ctrl+?` / `F1`) and global keyboard accelerators (`Ctrl+1/2/3`, `Ctrl+I`, `Ctrl+N`, `Ctrl+F`, `Ctrl+,`, `Ctrl+Q`).
+- **Open-source repository hygiene**:
+  - Added `SECURITY.md`, `.github/ISSUE_TEMPLATE/` forms, `.github/PULL_REQUEST_TEMPLATE.md`, refreshed `docs/screenshots/`, and AppStream `<screenshots>` metadata.
+
+### Changed
+
+- **GNOME HIG UI/UX redesign & simplification (`vitrine.ui`)**:
+  - Replaced separate headerbar modal launches with a unified `Adw.ViewStack` (`Library`, `Virtual LAN`, `Runtimes`), `Adw.ViewSwitcher`, and responsive narrow-width `Adw.ViewSwitcherBar` via `Adw.Breakpoint` (`max-width: 720sp`) with compact header/filter bar adaptation.
+  - Moved the Library from a sidebar/detail split into an `Adw.NavigationView` (Grid/List overview -> Game Detail page with 2 collapsed expander groups: `Display & Graphics` and `Prefix & Launch Options` with inline notes, plus overflow prefix tools).
+  - Simplified active `LanView` into a single-screen hero card + `Connected Peers` list and refactored `lan_dialog.py` / `runtime_dialog.py` into embedded tabs while keeping `LanDialog` and `RuntimeDialog` wrappers for compatibility.
+  - Collapsed `Advanced Options` in `InstallerDialog` and `AddGameDialog` and consolidated `PreferencesDialog` into a single scrollable page.
+
 ## [0.2.3] - 2026-12-30
 
 ### Fixed

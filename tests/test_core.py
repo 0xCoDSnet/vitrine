@@ -12,6 +12,8 @@ import pytest
 
 from vitrine.core.config import (
     CURRENT_SCHEMA,
+    LIBRARY_VIEWS,
+    THEMES,
     AppSettings,
     GameEntry,
     InvalidIdError,
@@ -534,3 +536,83 @@ def test_app_settings_update_fields_and_legacy_compat(tmp_path: Path) -> None:
     )
     assert coerced.auto_check_updates is False
     assert coerced.auto_update_runtimes is True
+
+
+def test_theme_library_view_and_game_favorite_last_played(tmp_path: Path) -> None:
+    assert CURRENT_SCHEMA == 1
+    assert THEMES == ("system", "light", "dark")
+    assert LIBRARY_VIEWS == ("grid", "list")
+
+    # 1. Minimal v1 JSON without new keys loads cleanly with defaults
+    paths = resolve_paths(tmp_path / "ui-foundation")
+    paths.ensure_dirs()
+    minimal_v1 = {
+        "version": 1,
+        "settings": {"language": "en"},
+        "games": {
+            "quake": {
+                "id": "quake",
+                "name": "Quake",
+                "exe": "/games/quake/quake.exe",
+                "workdir": "/games/quake",
+                "prefix": "quake",
+            }
+        },
+    }
+    paths.games_config.write_text(json.dumps(minimal_v1), encoding="utf-8")
+    loaded = load_config(paths)
+    assert loaded.settings.theme == "system"
+    assert loaded.settings.library_view == "grid"
+    assert loaded.games["quake"].favorite is False
+    assert loaded.games["quake"].last_played == ""
+
+    # 2. Valid round-trip for theme, library_view, favorite, and last_played
+    loaded.settings.theme = "dark"
+    loaded.settings.library_view = "list"
+    loaded.games["quake"].favorite = True
+    loaded.games["quake"].last_played = "  2026-12-30T05:00:00Z  "
+    save_config(paths, loaded)
+
+    reloaded = load_config(paths)
+    assert reloaded.settings.theme == "dark"
+    assert reloaded.settings.library_view == "list"
+    assert reloaded.games["quake"].favorite is True
+    assert reloaded.games["quake"].last_played == "2026-12-30T05:00:00Z"
+    serialized = reloaded.to_dict()
+    assert serialized["settings"]["theme"] == "dark"
+    assert serialized["settings"]["library_view"] == "list"
+    assert serialized["games"]["quake"]["favorite"] is True
+    assert serialized["games"]["quake"]["last_played"] == "2026-12-30T05:00:00Z"
+
+    # 3. Clamping & sanitization for invalid/corrupt inputs
+    norm = AppSettings.from_dict({"theme": "  LIGHT ", "library_view": " LIST "})
+    assert norm.theme == "light"
+    assert norm.library_view == "list"
+
+    clamped = AppSettings.from_dict({"theme": "neon-pink", "library_view": "carousel"})
+    assert clamped.theme == "system"
+    assert clamped.library_view == "grid"
+
+    bad_types = AppSettings.from_dict({"theme": 123, "library_view": None})
+    assert bad_types.theme == "system"
+    assert bad_types.library_view == "grid"
+
+    for bad_ts in (
+        "2026-12-30T05:00:00Z\ninjected",
+        "2026-12-30\x00bad",
+        "2026-12-30\x7fbad",
+        "x" * 65,
+        12345,
+    ):
+        entry = GameEntry.from_dict(
+            "quake",
+            {
+                "id": "quake",
+                "name": "Quake",
+                "exe": "/games/quake/quake.exe",
+                "favorite": 1,
+                "last_played": bad_ts,
+            },
+        )
+        assert entry.favorite is True
+        assert entry.last_played == ""

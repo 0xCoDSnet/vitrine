@@ -3,7 +3,7 @@
 ## Core Entities
 
 - **`AppPaths`** (`src/vitrine/core/paths.py`): Immutable directory layout resolving XDG paths (`config`, `data`, `state`, `cache`) or a single portable `--root` / `VITRINE_ROOT` directory.
-- **`GameEntry`** (`src/vitrine/core/config.py`): Validated per-game configuration (executable, working directory, managed prefix ID, runner, window mode, resolution, renderer, DXVK/VKD3D options, and launch environment) stored in `games.json`.
+- **`GameEntry`** (`src/vitrine/core/config.py`): Validated per-game configuration (executable, working directory, managed prefix ID, runner, window mode, resolution, renderer, DXVK/VKD3D options, launch environment, `notes`, `favorite`, and `last_played`) stored in `games.json`.
 - **`RunnerBackend` & `LaunchSpec`** (`src/vitrine/runners/base.py`): Protocol for prefix initialization and launching games or Wine tools from a self-contained `LaunchSpec` (`argv`, `env`, `cwd`, `prefix_path`, `log_file`, `dxvk_conf`).
 - **`LanRoomConfig`, `LanRoomStore` & `LanManager`** (`src/vitrine/core/lan.py`): Validated P2P virtual LAN room configuration, `auto` reachability resolution, invite URI codec (`vitrine-lan://v1/...`), `0600` saved rooms store (`lan_rooms.json`) with fail-closed 1-click room switching, Windows EasyTier `.toml` export, 1-click `CAP_NET_ADMIN` grant, and hardened `easytier-core` lifecycle control.
 - **`UpdateManager`** (`src/vitrine/core/updater.py`): ETag-cached GitHub Releases checker, fail-closed SHA-256 verification, AST version/syntax validation, atomic swap with full rollback for `user_install`, verified native distro package downloads, idle-only runtime auto-updates, and 1-click Wine+DXVK auto-setup.
@@ -41,7 +41,7 @@ flowchart LR
 | `src/vitrine/__main__.py` | `python -m vitrine` entry point |
 | `src/vitrine/cli.py` | Argument parsing, headless commands (`install`, `run`, `stop`, `list`, `lan`, `update`), `--check-ui`, GUI handoff |
 | `src/vitrine/core/paths.py` | `AppPaths` resolution for XDG Base Directory and portable `--root` / `VITRINE_ROOT` |
-| `src/vitrine/core/config.py` | `AppSettings` (incl. `auto_check_updates`, `auto_update_runtimes`), `GameEntry`, `games.json` schema validation, `fcntl` locking, atomic saves |
+| `src/vitrine/core/config.py` | Backwards-compatible v1 `AppSettings` (`auto_check_updates`, `auto_update_runtimes`, `lan_default_relay`, `theme`, `library_view`), `GameEntry` (`favorite`, `last_played`, `notes`), `games.json` schema validation, `fcntl` locking, atomic saves |
 | `src/vitrine/core/display.py` | Resolution parsing (`WxH`), monitor probing (`Gdk`, `xrandr`, `kscreen-doctor`, `monitors.xml`), aspect helpers |
 | `src/vitrine/core/lan.py` | EasyTier P2P Virtual LAN (`LanManager`, `LanRoomStore`, `auto` mode resolution, invite codec, TOML renderer, IPv6/STUN/UPnP probe, 1-click `CAP_NET_ADMIN`/`pkexec`) |
 | `src/vitrine/core/updater.py` | Automatic app & runtime updater (`UpdateManager`, fail-closed SHA-256, AST checks, atomic swap + rollback, 1-click gaming runtime setup) |
@@ -52,7 +52,14 @@ flowchart LR
 | `src/vitrine/installer/wizard.py` | Prefix snapshotting, `.exe`/`.msi` installer execution, candidate ranking, Windows path mapping |
 | `src/vitrine/installer/lnk_parser.py` | Pure-Python MS-SHLLINK (`.lnk`) binary parser |
 | `src/vitrine/installer/pe_icon.py` | Pure-Python PE32/PE32+ `RT_GROUP_ICON` / `RT_ICON` extractor |
-| `src/vitrine/ui/` | GTK4 / Libadwaita application window, library view, installer wizard dialog, runtime manager, P2P LAN dialog |
+| `src/vitrine/ui/__init__.py` | `APP_ID`, application CSS, `apply_color_scheme`, shared UI and formatting helpers |
+| `src/vitrine/ui/app.py` | `VitrineApp` (`Adw.Application`) startup, CSS/icon-theme registration, global keyboard accelerators |
+| `src/vitrine/ui/main_window.py` | `MainWindow`: `Adw.ViewStack` + `Adw.ViewSwitcher` / `Adw.ViewSwitcherBar` + `Adw.Breakpoint`, Library `Adw.NavigationView` (Grid/List -> Detail), inline theme switcher |
+| `src/vitrine/ui/lan_dialog.py` | `LanView` embedded P2P Virtual LAN tab + backwards-compatible `LanDialog` wrapper |
+| `src/vitrine/ui/runtime_dialog.py` | `RuntimeView` embedded Runtime Manager tab + backwards-compatible `RuntimeDialog` wrapper |
+| `src/vitrine/ui/installer_dialog.py` | `InstallerDialog` 3-step `Adw.NavigationView` wizard (Setup -> Running -> Confirm) |
+| `src/vitrine/ui/dialogs.py` | 2-tab `PreferencesDialog` (General with Appearance + Storage), `AddGameDialog`, `DeleteGameDialog`, `LogViewerDialog` |
+| `src/vitrine/ui/shortcuts.py` | `build_shortcuts_window` (`Gtk.ShortcutsWindow` overlay) |
 
 ## Safety Invariants
 

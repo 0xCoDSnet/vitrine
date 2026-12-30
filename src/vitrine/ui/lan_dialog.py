@@ -77,8 +77,8 @@ def _default_toml_filename(cfg: LanRoomConfig) -> str:
     return "vitrine-lan.toml"
 
 
-class LanDialog(Adw.Dialog):
-    """Manage EasyTier P2P Virtual LAN rooms, saved rooms, invites, Windows TOML, and peers."""
+class LanView(Gtk.Box):
+    """Embeddable view for EasyTier P2P Virtual LAN rooms, invites, Windows TOML, and peers."""
 
     def __init__(
         self,
@@ -91,11 +91,13 @@ class LanDialog(Adw.Dialog):
         active_room_setter: Callable[[LanRoomConfig | None], None] | None = None,
         on_status_changed: Callable[[bool], None] | None = None,
         on_open_runtimes: Callable[[], None] | None = None,
+        on_toast: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(
-            title=t("lan.title"),
-            content_width=620,
-            content_height=660,
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=0,
+            hexpand=True,
+            vexpand=True,
         )
         self.paths = paths
         self.runtime_manager = runtime_manager
@@ -105,6 +107,7 @@ class LanDialog(Adw.Dialog):
         self._active_room_setter = active_room_setter
         self._on_status_changed = on_status_changed
         self._on_open_runtimes = on_open_runtimes
+        self._on_toast = on_toast
         self._local_room: LanRoomConfig | None = None
         self._active_network_name: str = ""
         self._default_relay: str = self._load_default_relay()
@@ -123,14 +126,6 @@ class LanDialog(Adw.Dialog):
         self._room_action_btns: list[Gtk.Button] = []
         self._mode_keys: list[str] = list(_LAN_CREATE_MODES)
 
-        self._toast_overlay = Adw.ToastOverlay()
-        toolbar_view = Adw.ToolbarView()
-
-        header = Adw.HeaderBar()
-        toolbar_view.add_top_bar(header)
-
-        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-
         # Inline live progress strip shown during auto-install / probe / connect / switch
         self._action_status_box = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -147,22 +142,54 @@ class LanDialog(Adw.Dialog):
         self._action_status_box.append(self._action_progress_bar)
         self._action_status_box.append(self._action_status_lbl)
         self._action_status_box.set_visible(False)
-        content_box.append(self._action_status_box)
+        self.append(self._action_status_box)
 
         self._main_stack = Gtk.Stack()
         self._main_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self._main_stack.set_vexpand(True)
         self._main_stack.add_named(self._build_setup_page(), "setup")
         self._main_stack.add_named(self._build_active_page(), "active")
-        content_box.append(self._main_stack)
-
-        toolbar_view.set_content(content_box)
-        self._toast_overlay.set_child(toolbar_view)
-        self.set_child(self._toast_overlay)
-
-        self.connect("closed", self._on_closed)
+        self.append(self._main_stack)
 
         self._initialize_view()
+
+    def activate_view(self) -> None:
+        """Refresh state and start/resume peer polling when the LAN tab becomes visible."""
+        if self._closed:
+            return
+        self._refresh_engine_and_priv_hints()
+        self._refresh_saved_rooms()
+        if (
+            self._get_active_room() is not None
+            or self._main_stack.get_visible_child_name() == "active"
+        ):
+            self._start_polling()
+            self._poll_once()
+        else:
+            self._check_existing_session_async()
+            if self._reachability is None:
+                self._start_reachability_probe()
+
+    def deactivate_view(self) -> None:
+        """Pause background peer polling when switching away from the LAN tab."""
+        self._stop_polling()
+
+    def dispose_view(self) -> None:
+        """Mark the view disposed and cancel any active polling timer."""
+        self._closed = True
+        self._stop_polling()
+
+    def refresh(self) -> None:
+        """Refresh hints, saved rooms, and active session status."""
+        if self._closed:
+            return
+        self._refresh_engine_and_priv_hints()
+        self._refresh_saved_rooms()
+        if (
+            self._get_active_room() is not None
+            or self._main_stack.get_visible_child_name() == "active"
+        ):
+            self._poll_once()
 
     # ------------------------------------------------------------------
     # State & UI Helpers
@@ -186,7 +213,8 @@ class LanDialog(Adw.Dialog):
     def _show_toast(self, message: str) -> None:
         if self._closed:
             return
-        self._toast_overlay.add_toast(Adw.Toast(title=esc(message)))
+        if self._on_toast is not None:
+            self._on_toast(message)
 
     def _copy_clipboard(self, text: str) -> None:
         if self.get_display() is not None:
@@ -311,7 +339,7 @@ class LanDialog(Adw.Dialog):
         scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
 
         clamp = Adw.Clamp(
-            maximum_size=580,
+            maximum_size=720,
             margin_top=14,
             margin_bottom=24,
             margin_start=16,
@@ -624,7 +652,7 @@ class LanDialog(Adw.Dialog):
         details = " · ".join(parts)
         if report.can_friend_host:
             self._reachability_row.set_subtitle(t("lan.reachability_ok", details=details))
-            self._reachability_icon.set_from_icon_name("emblem-ok-symbolic")
+            self._reachability_icon.set_from_icon_name("object-select-symbolic")
         else:
             self._reachability_row.set_subtitle(t("lan.reachability_limited", details=details))
             self._reachability_icon.set_from_icon_name("dialog-warning-symbolic")
@@ -1016,7 +1044,7 @@ class LanDialog(Adw.Dialog):
         scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
 
         clamp = Adw.Clamp(
-            maximum_size=580,
+            maximum_size=720,
             margin_top=14,
             margin_bottom=24,
             margin_start=16,
@@ -1024,101 +1052,102 @@ class LanDialog(Adw.Dialog):
         )
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
 
-        # 1. Session Info Group
-        session_group = Adw.PreferencesGroup(title=esc(t("lan.session_group")))
+        # 0. Active LAN Hero Card
+        hero_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        hero_card.add_css_class("card")
+        hero_card.add_css_class("lan-hero-card")
 
-        self._session_status_row = Adw.ActionRow(title=t("lan.status_row"), use_markup=False)
+        hero_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hero_icon = Gtk.Image.new_from_icon_name("network-transmit-receive-symbolic")
+        hero_icon.set_pixel_size(28)
+        hero_icon.set_valign(Gtk.Align.CENTER)
+        hero_top.append(hero_icon)
+
+        hero_title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+        title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._hero_room_label = Gtk.Label(
+            label=t("lan.room_unnamed"),
+            xalign=0.0,
+            wrap=True,
+        )
+        self._hero_room_label.add_css_class("title-2")
+        title_row.append(self._hero_room_label)
+
+        self._hero_mode_chip = Gtk.Label(label="", valign=Gtk.Align.CENTER)
+        self._hero_mode_chip.add_css_class("chip-pill")
+        self._hero_mode_chip.set_visible(False)
+        title_row.append(self._hero_mode_chip)
+        hero_title_box.append(title_row)
+
+        ip_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._hero_ip_label = Gtk.Label(label=t("lan.ip_pending"), xalign=0.0, selectable=True)
+        self._hero_ip_label.add_css_class("dim-label")
+        self._hero_ip_label.add_css_class("caption")
+        ip_line.append(self._hero_ip_label)
+
+        self._hero_copy_ip_btn = Gtk.Button(
+            icon_name="edit-copy-symbolic",
+            tooltip_text=t("common.copy"),
+            valign=Gtk.Align.CENTER,
+        )
+        self._hero_copy_ip_btn.add_css_class("flat")
+        self._hero_copy_ip_btn.connect("clicked", self._on_copy_ip)
+        self._copy_ip_btn = self._hero_copy_ip_btn
+        ip_line.append(self._hero_copy_ip_btn)
+        hero_title_box.append(ip_line)
+
+        hint_lbl = Gtk.Label(label=t("lan.windows_hint_sub"), xalign=0.0, wrap=True)
+        hint_lbl.add_css_class("dim-label")
+        hint_lbl.add_css_class("caption")
+        hero_title_box.append(hint_lbl)
+        hero_top.append(hero_title_box)
+
         self._session_status_pill = Gtk.Label(
             label=t("lan.status_online"),
             valign=Gtk.Align.CENTER,
         )
         self._session_status_pill.add_css_class("status-pill-running")
-        self._session_status_row.add_suffix(self._session_status_pill)
-        session_group.add(self._session_status_row)
+        hero_top.append(self._session_status_pill)
+        hero_card.append(hero_top)
 
+        hero_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._hero_copy_invite_btn = Gtk.Button(label=t("lan.copy_invite_btn"))
+        self._hero_copy_invite_btn.connect("clicked", self._on_copy_invite)
+        self._copy_invite_btn = self._hero_copy_invite_btn
+        hero_actions.append(self._hero_copy_invite_btn)
+
+        self._hero_export_toml_btn = Gtk.Button(label=t("lan.export_toml_btn"))
+        self._hero_export_toml_btn.connect("clicked", self._on_export_toml)
+        self._export_toml_btn = self._hero_export_toml_btn
+        hero_actions.append(self._hero_export_toml_btn)
+
+        spacer = Gtk.Box(hexpand=True)
+        hero_actions.append(spacer)
+
+        self._disconnect_btn = Gtk.Button(label=t("lan.disconnect_btn"))
+        self._disconnect_btn.add_css_class("destructive-action")
+        self._disconnect_btn.add_css_class("pill")
+        self._disconnect_btn.connect("clicked", self._on_disconnect_clicked)
+        self._stop_btn = self._disconnect_btn
+        hero_actions.append(self._disconnect_btn)
+        hero_card.append(hero_actions)
+
+        root.append(hero_card)
+
+        # Keep lightweight off-screen reference synced for external/test inspection.
         self._session_ip_row = Adw.ActionRow(
             title=t("lan.ip_row"),
             subtitle=t("lan.ip_pending"),
             use_markup=False,
         )
-        self._session_ip_row.set_subtitle_selectable(True)
-        self._copy_ip_btn = Gtk.Button(
-            icon_name="edit-copy-symbolic",
-            tooltip_text=t("common.copy"),
-            valign=Gtk.Align.CENTER,
-        )
-        self._copy_ip_btn.add_css_class("flat")
-        self._copy_ip_btn.connect("clicked", self._on_copy_ip)
-        self._session_ip_row.add_suffix(self._copy_ip_btn)
-        session_group.add(self._session_ip_row)
 
-        self._session_mode_row = Adw.ActionRow(
-            title=t("lan.mode_row"),
-            subtitle="",
-            use_markup=False,
-        )
-        session_group.add(self._session_mode_row)
-
-        self._session_room_row = Adw.ActionRow(
-            title=t("lan.room_row"),
-            subtitle=t("lan.room_unnamed"),
-            use_markup=False,
-        )
-        session_group.add(self._session_room_row)
-
-        root.append(session_group)
-
-        # 2. Invite & Windows Export Group
-        share_group = Adw.PreferencesGroup(title=esc(t("lan.share_group")))
-
-        self._copy_invite_row = Adw.ActionRow(
-            title=t("lan.copy_invite_btn"),
-            subtitle=t("lan.copy_invite_sub"),
-            use_markup=False,
-        )
-        self._copy_invite_btn = Gtk.Button(label=t("common.copy"), valign=Gtk.Align.CENTER)
-        self._copy_invite_btn.connect("clicked", self._on_copy_invite)
-        self._copy_invite_row.add_suffix(self._copy_invite_btn)
-        self._copy_invite_row.set_activatable_widget(self._copy_invite_btn)
-        share_group.add(self._copy_invite_row)
-
-        self._export_toml_row = Adw.ActionRow(
-            title=t("lan.export_toml_btn"),
-            subtitle=t("lan.export_toml_sub"),
-            use_markup=False,
-        )
-        self._export_toml_btn = Gtk.Button(label=t("common.save"), valign=Gtk.Align.CENTER)
-        self._export_toml_btn.connect("clicked", self._on_export_toml)
-        self._export_toml_row.add_suffix(self._export_toml_btn)
-        self._export_toml_row.set_activatable_widget(self._export_toml_btn)
-        share_group.add(self._export_toml_row)
-
-        hint_row = Adw.ActionRow(
-            title=t("lan.windows_hint_title"),
-            subtitle=t("lan.windows_hint_sub"),
-            use_markup=False,
-        )
-        hint_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
-        share_group.add(hint_row)
-
-        root.append(share_group)
-
-        # 3. Live Peers Group
+        # 1. Connected Peers Group
         self._peers_group = Adw.PreferencesGroup(title=esc(t("lan.peers_group")))
         root.append(self._peers_group)
 
-        # 4. Saved Rooms for 1-click switching
+        # 2. My Rooms for 1-click switching
         self._active_rooms_group = Adw.PreferencesGroup(title=esc(t("lan.rooms_group")))
         root.append(self._active_rooms_group)
-
-        # 5. Disconnect button
-        btn_box = Gtk.Box(halign=Gtk.Align.CENTER, margin_top=4)
-        self._disconnect_btn = Gtk.Button(label=t("lan.disconnect_btn"))
-        self._disconnect_btn.add_css_class("destructive-action")
-        self._disconnect_btn.add_css_class("pill")
-        self._disconnect_btn.connect("clicked", self._on_disconnect_clicked)
-        btn_box.append(self._disconnect_btn)
-        root.append(btn_box)
 
         clamp.set_child(root)
         scrolled.set_child(clamp)
@@ -1144,31 +1173,32 @@ class LanDialog(Adw.Dialog):
         if status.error:
             self._session_status_pill.set_text(t("lan.status_error"))
             self._session_status_pill.add_css_class("status-pill-stopped")
-            self._session_status_row.set_subtitle(status.error)
+            self._session_status_pill.set_tooltip_text(status.error)
         else:
             self._session_status_pill.set_text(t("lan.status_online"))
             self._session_status_pill.add_css_class("status-pill-running")
-            self._session_status_row.set_subtitle("")
+            self._session_status_pill.set_tooltip_text(None)
 
         # Virtual IP
         ip_text = status.local_ip
-        self._session_ip_row.set_subtitle(ip_text if ip_text else t("lan.ip_pending"))
-        self._copy_ip_btn.set_sensitive(bool(ip_text))
+        ip_display = ip_text if ip_text else t("lan.ip_pending")
+        self._session_ip_row.set_subtitle(ip_display)
+        self._hero_ip_label.set_text(ip_display)
+        self._hero_copy_ip_btn.set_sensitive(bool(ip_text))
 
         # Mode & Room
         mode_val = status.mode or (cfg.mode if cfg is not None else "")
-        self._session_mode_row.set_subtitle(self._mode_label(mode_val))
+        self._hero_mode_chip.set_text(self._mode_label(mode_val))
+        self._hero_mode_chip.set_visible(bool(mode_val))
 
         room_val = status.room_name or (cfg.room_name if cfg is not None else "")
-        self._session_room_row.set_subtitle(room_val if room_val else t("lan.room_unnamed"))
+        room_display = room_val if room_val else t("lan.room_unnamed")
+        self._hero_room_label.set_text(room_display)
 
         # Invite & Windows export availability
         has_cfg = cfg is not None
-        self._copy_invite_btn.set_sensitive(has_cfg)
-        self._export_toml_btn.set_sensitive(has_cfg)
-        self._copy_invite_row.set_subtitle(
-            t("lan.copy_invite_sub") if has_cfg else t("lan.invite_unavailable")
-        )
+        self._hero_copy_invite_btn.set_sensitive(has_cfg)
+        self._hero_export_toml_btn.set_sensitive(has_cfg)
 
         # Peers list & saved rooms
         self._render_peers(status.peers)
@@ -1221,7 +1251,7 @@ class LanDialog(Adw.Dialog):
             self._peer_rows.append(row)
 
     def _on_copy_ip(self, _btn: Gtk.Button) -> None:
-        ip_text = self._session_ip_row.get_subtitle() or ""
+        ip_text = self._hero_ip_label.get_text() or ""
         if not ip_text or ip_text == t("lan.ip_pending"):
             return
         self._copy_clipboard(ip_text)
@@ -1411,6 +1441,73 @@ class LanDialog(Adw.Dialog):
 
         run_in_thread(_work, on_done=_done, on_error=_err)
 
+
+class LanDialog(Adw.Dialog):
+    """Backwards-compatible Adw.Dialog wrapper around LanView."""
+
+    def __init__(
+        self,
+        paths: AppPaths,
+        runtime_manager: RuntimeManager,
+        lan_manager: LanManager,
+        *,
+        room_store: LanRoomStore | None = None,
+        active_room_getter: Callable[[], LanRoomConfig | None] | None = None,
+        active_room_setter: Callable[[LanRoomConfig | None], None] | None = None,
+        on_status_changed: Callable[[bool], None] | None = None,
+        on_open_runtimes: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(
+            title=t("lan.title"),
+            content_width=620,
+            content_height=660,
+        )
+        toast_overlay = Adw.ToastOverlay()
+        toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_top_bar(Adw.HeaderBar())
+
+        view = LanView(
+            paths,
+            runtime_manager,
+            lan_manager,
+            room_store=room_store,
+            active_room_getter=active_room_getter,
+            active_room_setter=active_room_setter,
+            on_status_changed=on_status_changed,
+            on_open_runtimes=on_open_runtimes,
+            on_toast=lambda msg: self._show_toast(msg),
+        )
+        object.__setattr__(self, "_toast_overlay", toast_overlay)
+        object.__setattr__(self, "_view", view)
+
+        toolbar_view.set_content(view)
+        toast_overlay.set_child(toolbar_view)
+        self.set_child(toast_overlay)
+        self.connect("closed", self._on_closed)
+
     def _on_closed(self, _dialog: Adw.Dialog) -> None:
-        self._closed = True
-        self._stop_polling()
+        self._view.dispose_view()
+
+    def _show_toast(self, message: str) -> None:
+        if self._view._closed:
+            return
+        self._toast_overlay.add_toast(Adw.Toast(title=esc(message)))
+
+    def refresh(self) -> None:
+        """Refresh hints, saved rooms, and active session status."""
+        self._view.refresh()
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._view, name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in {"_toast_overlay", "_view"} or "_view" not in self.__dict__:
+            super().__setattr__(name, value)
+            return
+        if name in type(self).__dict__ or hasattr(Adw.Dialog, name):
+            super().__setattr__(name, value)
+            return
+        if hasattr(self._view, name):
+            setattr(self._view, name, value)
+            return
+        super().__setattr__(name, value)

@@ -26,6 +26,8 @@ RENDERERS: tuple[str, ...] = ("dxvk", "opengl", "wined3d")
 DISPLAY_DRIVERS: tuple[str, ...] = ("xwayland", "wayland")
 DXVK_VSYNC_MODES: tuple[str, ...] = ("off", "on", "app")
 DXVK_HUD_MODES: tuple[str, ...] = ("none", "fps", "full")
+THEMES: tuple[str, ...] = ("system", "light", "dark")
+LIBRARY_VIEWS: tuple[str, ...] = ("grid", "list")
 
 
 class SchemaVersionError(RuntimeError):
@@ -75,6 +77,8 @@ class AppSettings:
     auto_check_updates: bool = True
     auto_update_runtimes: bool = True
     lan_default_relay: str = ""
+    theme: str = "system"
+    library_view: str = "grid"
 
     def __post_init__(self) -> None:
         self.language = str(self.language or "auto").strip() or "auto"
@@ -105,6 +109,8 @@ class AppSettings:
             self.lan_default_relay = ""
         else:
             self.lan_default_relay = raw_relay
+        self.theme = _clamp_choice(self.theme, THEMES, "system")
+        self.library_view = _clamp_choice(self.library_view, LIBRARY_VIEWS, "grid")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +122,8 @@ class AppSettings:
             "auto_check_updates": self.auto_check_updates,
             "auto_update_runtimes": self.auto_update_runtimes,
             "lan_default_relay": self.lan_default_relay,
+            "theme": self.theme,
+            "library_view": self.library_view,
         }
 
     @classmethod
@@ -134,6 +142,8 @@ class AppSettings:
             auto_check_updates=(True if raw_auto_check is None else bool(raw_auto_check)),
             auto_update_runtimes=(True if raw_auto_runtimes is None else bool(raw_auto_runtimes)),
             lan_default_relay=(raw_relay if isinstance(raw_relay, str) else ""),
+            theme=str(raw.get("theme") or "system"),
+            library_view=str(raw.get("library_view") or "grid"),
         )
 
 
@@ -159,6 +169,8 @@ class GameEntry:
     args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     notes: str = ""
+    favorite: bool = False
+    last_played: str = ""
 
     def __post_init__(self) -> None:
         self.id = validate_id(self.id)
@@ -191,6 +203,19 @@ class GameEntry:
             else {}
         )
         self.notes = str(self.notes or "")
+        self.favorite = bool(self.favorite)
+        raw_last_played = (
+            self.last_played.strip()
+            if isinstance(self.last_played, str)
+            else ""
+        )
+        if raw_last_played and (
+            len(raw_last_played) > 64
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_last_played)
+        ):
+            self.last_played = ""
+        else:
+            self.last_played = raw_last_played
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -212,6 +237,8 @@ class GameEntry:
             "args": list(self.args),
             "env": dict(self.env),
             "notes": self.notes,
+            "favorite": self.favorite,
+            "last_played": self.last_played,
         }
 
     @classmethod
@@ -227,6 +254,7 @@ class GameEntry:
         prefix = validate_id(str(raw_prefix)) if raw_prefix else validated_gid
         exe = str(raw.get("exe") or "")
         workdir = str(raw.get("workdir") or (str(Path(exe).parent) if exe else ""))
+        raw_last_played = raw.get("last_played")
         return cls(
             id=entry_id,
             name=str(raw.get("name") or entry_id),
@@ -250,6 +278,8 @@ class GameEntry:
                 else {}
             ),
             notes=str(raw.get("notes") or ""),
+            favorite=bool(raw.get("favorite", False)),
+            last_played=(raw_last_played if isinstance(raw_last_played, str) else ""),
         )
 
 

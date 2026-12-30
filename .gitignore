@@ -34,3 +34,6 @@ SHA256SUMS.txt
 *.swp
 *.swo
 *~
+
+# Local tooling
+.mindforge/
