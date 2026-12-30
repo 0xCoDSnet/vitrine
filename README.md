@@ -60,15 +60,15 @@ Download the package for your distribution from [GitHub Releases](https://github
 
 - **Fedora / RHEL**:
   ```bash
-  sudo dnf install ./vitrine-0.2.3-1.noarch.rpm
+  sudo dnf install ./vitrine-0.3.0-1.noarch.rpm
   ```
 - **Debian / Ubuntu**:
   ```bash
-  sudo apt install ./vitrine_0.2.3_all.deb
+  sudo apt install ./vitrine_0.3.0_all.deb
   ```
 - **Arch Linux**:
   ```bash
-  sudo pacman -U ./vitrine-0.2.3-1-any.pkg.tar.zst
+  sudo pacman -U ./vitrine-0.3.0-1-any.pkg.tar.zst
   ```
 
 ### User-Space Installer (No `sudo` Required)
@@ -79,7 +79,7 @@ Install system GTK4 bindings once (if not already installed):
 - Ubuntu / Debian: `sudo apt install python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`
 - Arch Linux: `sudo pacman -S python python-gobject gtk4 libadwaita`
 
-Then run the user-space installer from a release tarball (`vitrine-0.2.3-linux-portable.tar.gz`) or git checkout:
+Then run the user-space installer from a release tarball (`vitrine-0.3.0-linux-portable.tar.gz`) or git checkout:
 
 ```bash
 ./packaging/install.sh
@@ -130,7 +130,7 @@ vitrine [OPTIONS] [COMMAND]
 | `vitrine update [--check\|--apply] [--runtimes-only] [--json]` | Check for or apply Vitrine and runtime updates (fail-closed SHA-256 + atomic rollback) |
 | `--root PATH` | Use a portable root directory (overrides `VITRINE_ROOT` and XDG paths) |
 | `--check-ui` | Verify GTK4 and Libadwaita bindings and exit |
-| `--version` | Print `vitrine 0.2.3` and exit |
+| `--version` | Print `vitrine 0.3.0` and exit |
 
 ## Automatic Updates & 1-Click Setup
 
@@ -167,8 +167,9 @@ By default Vitrine follows the XDG Base Directory specification. Passing `--root
 ## Roadmap
 
 - **v0.1**: Managed `Kron4ek/Wine-Builds` & system Wine runners, DXVK / VKD3D-Proton runtime manager, guided `.exe`/`.msi` installer wizard, isolated prefixes, per-game display and frame-cap controls, CLI, `.deb`/`.rpm`/`.pkg.tar.zst` packages.
-- **v0.2** (current): EasyTier P2P Virtual LAN (saved rooms, Auto mode, Windows `.toml` export, 1-click `CAP_NET_ADMIN`), safe automatic updates (fail-closed SHA-256 + atomic rollback), 1-click Wine + DXVK setup, and Runtime Manager hardening.
-- **v0.3** (planned): `umu-run` + GE-Proton runner backend (`UmuProtonRunner`), Flatpak packaging, and controller / GameMode integration.
+- **v0.2**: EasyTier P2P Virtual LAN (saved rooms, Auto mode, Windows `.toml` export, 1-click `CAP_NET_ADMIN`), safe automatic updates (fail-closed SHA-256 + atomic rollback), 1-click Wine + DXVK setup, and Runtime Manager hardening.
+- **v0.3** (current): GNOME HIG UI/UX redesign (`Adw.ViewStack` unified Library, Virtual LAN, and Runtimes navigation, Grid/List views, favorites/filters, inline notes, System/Light/Dark themes, keyboard shortcuts, and open-source launch prep).
+- **v0.4** (planned): `umu-run` + GE-Proton runner backend (`UmuProtonRunner`), Flatpak packaging, and controller / GameMode integration.
 
 ## Security & Contributing
 

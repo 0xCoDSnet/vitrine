@@ -60,15 +60,15 @@ Vitrine подойдёт тем, кому нужен лёгкий нативны
 
 - **Fedora / RHEL**:
   ```bash
-  sudo dnf install ./vitrine-0.2.3-1.noarch.rpm
+  sudo dnf install ./vitrine-0.3.0-1.noarch.rpm
   ```
 - **Debian / Ubuntu**:
   ```bash
-  sudo apt install ./vitrine_0.2.3_all.deb
+  sudo apt install ./vitrine_0.3.0_all.deb
   ```
 - **Arch Linux**:
   ```bash
-  sudo pacman -U ./vitrine-0.2.3-1-any.pkg.tar.zst
+  sudo pacman -U ./vitrine-0.3.0-1-any.pkg.tar.zst
   ```
 
 ### Пользовательская установка (без `sudo`)
@@ -79,7 +79,7 @@ Vitrine подойдёт тем, кому нужен лёгкий нативны
 - Ubuntu / Debian: `sudo apt install python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`
 - Arch Linux: `sudo pacman -S python python-gobject gtk4 libadwaita`
 
-Затем запустите установщик из архива `vitrine-0.2.3-linux-portable.tar.gz` или локального клона репозитория:
+Затем запустите установщик из архива `vitrine-0.3.0-linux-portable.tar.gz` или локального клона репозитория:
 
 ```bash
 ./packaging/install.sh
@@ -130,7 +130,7 @@ vitrine [ОПЦИИ] [КОМАНДА]
 | `vitrine update [--check\|--apply] [--runtimes-only] [--json]` | Проверить или применить обновления Vitrine и рантаймов (SHA-256 + атомарный откат) |
 | `--root PATH` | Использовать портативный каталог (переопределяет `VITRINE_ROOT` и XDG) |
 | `--check-ui` | Проверить доступность GTK4 и Libadwaita и выйти |
-| `--version` | Вывести `vitrine 0.2.3` и выйти |
+| `--version` | Вывести `vitrine 0.3.0` и выйти |
 
 ## Автообновления и автонастройка в 1 клик
 
@@ -167,8 +167,9 @@ vitrine [ОПЦИИ] [КОМАНДА]
 ## План развития
 
 - **v0.1**: встроенный менеджер `Kron4ek/Wine-Builds`, DXVK и VKD3D-Proton, системный Wine, мастер установки `.exe`/`.msi`, изолированные префиксы, настройки экрана и FPS, CLI, пакеты `.deb`/`.rpm`/`.pkg.tar.zst`.
-- **v0.2** (текущая версия): P2P Virtual LAN на базе EasyTier (сохранённые комнаты, режим «Авто», экспорт `.toml` для Windows, `CAP_NET_ADMIN` в 1 клик), безопасные автообновления (fail-closed SHA-256 и атомарный откат), автонастройка Wine + DXVK в 1 клик и усиление безопасности менеджера рантаймов.
-- **v0.3** (в планах): бэкенд `umu-run` + GE-Proton (`UmuProtonRunner`), пакет Flatpak, интеграция с GameMode и контроллерами.
+- **v0.2**: P2P Virtual LAN на базе EasyTier (сохранённые комнаты, режим «Авто», экспорт `.toml` для Windows, `CAP_NET_ADMIN` в 1 клик), безопасные автообновления (fail-closed SHA-256 и атомарный откат), автонастройка Wine + DXVK в 1 клик и усиление безопасности менеджера рантаймов.
+- **v0.3** (текущая версия): редизайн интерфейса по GNOME HIG (единая навигация Библиотека / Виртуальная LAN / Рантаймы на `Adw.ViewStack`, режимы Плитка/Список, избранное и фильтры, заметки к играм, светлая и тёмная темы, горячие клавиши и подготовка к open-source публикации).
+- **v0.4** (в планах): бэкенд `umu-run` + GE-Proton (`UmuProtonRunner`), пакет Flatpak, интеграция с GameMode и контроллерами.
 
 ## Безопасность и участие в разработке
 

@@ -69,6 +69,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.3.0" date="2026-12-30">
+      <description>
+        <p>Redesigned the GTK4 and Libadwaita interface with unified Library, Virtual LAN, and Runtimes navigation, Grid and List library views with 1-click launch, favorites and filters, a streamlined single-screen active LAN view, per-game notes, System/Light/Dark appearance switching, keyboard shortcuts, and responsive narrow-window layout.</p>
+      </description>
+    </release>
     <release version="0.2.3" date="2026-12-30">
       <description>
         <p>Verified public community relays with a real unprivileged easytier-core --no-tun handshake probe and attached up to 3 verified relays for automatic failover, omitted Linux host hostname from exported Windows .toml configs by default, and fixed Linux host listeners dual-stack conflict (0.0.0.0 + [::]).</p>
