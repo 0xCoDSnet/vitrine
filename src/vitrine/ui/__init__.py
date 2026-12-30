@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import threading
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ def esc(text: str) -> str:
 
 CSS = """
 .status-dot-running {
-    background-color: #2ec27e;
+    background-color: @success_color;
     border-radius: 99px;
     min-width: 10px;
     min-height: 10px;
@@ -39,17 +40,27 @@ CSS = """
     min-width: 10px;
     min-height: 10px;
 }
-.status-pill-running {
-    background-color: alpha(#2ec27e, 0.18);
-    color: #2ec27e;
+.status-pill-running,
+.status-pill-online {
+    background-color: alpha(@success_color, 0.16);
+    color: @success_color;
     border-radius: 99px;
     padding: 3px 10px;
     font-weight: 600;
     font-size: 12px;
 }
-.status-pill-stopped {
+.status-pill-stopped,
+.status-pill-offline {
     background-color: alpha(currentColor, 0.10);
     color: alpha(currentColor, 0.72);
+    border-radius: 99px;
+    padding: 3px 10px;
+    font-weight: 600;
+    font-size: 12px;
+}
+.status-pill-warning {
+    background-color: alpha(@warning_color, 0.18);
+    color: @warning_color;
     border-radius: 99px;
     padding: 3px 10px;
     font-weight: 600;
@@ -70,14 +81,125 @@ CSS = """
     font-weight: 600;
     font-size: 11px;
 }
+.chip-pill {
+    background-color: alpha(currentColor, 0.08);
+    border-radius: 99px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
 .hero-card {
     padding: 18px;
+}
+.hero-icon-well {
+    border-radius: 16px;
+    padding: 10px;
+    background-color: alpha(@accent_bg_color, 0.10);
+}
+.lan-hero-card,
+.runtime-summary-card {
+    padding: 16px;
+}
+.game-card {
+    background-color: @card_bg_color;
+    border: 1px solid alpha(currentColor, 0.08);
+    border-radius: 14px;
+    transition: background-color 150ms ease, border-color 150ms ease;
+}
+.game-card:hover {
+    background-color: mix(@card_bg_color, currentColor, 0.03);
+    border-color: alpha(@accent_bg_color, 0.35);
+}
+.game-card-running {
+    border-color: alpha(@success_color, 0.55);
+}
+.game-card-running:hover {
+    border-color: alpha(@success_color, 0.80);
+}
+.game-card-icon-well {
+    border-radius: 12px;
+    background-color: alpha(@accent_bg_color, 0.09);
+    min-height: 108px;
+}
+.game-card-play {
+    border-radius: 99px;
+    min-width: 32px;
+    min-height: 32px;
+    padding: 4px 12px;
+}
+.game-card-fav {
+    border-radius: 99px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 2px;
+}
+.favorite-active {
+    color: #e5a50a;
+}
+.theme-selector {
+    padding: 8px 12px;
+}
+.theme-btn {
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-radius: 99px;
+    border: 1px solid alpha(currentColor, 0.18);
+}
+.theme-btn:checked {
+    outline: 2px solid @accent_bg_color;
+    outline-offset: 2px;
+}
+.theme-system {
+    background-image: linear-gradient(135deg, #ffffff 50%, #242424 50%);
+}
+.theme-light {
+    background-color: #ffffff;
+}
+.theme-dark {
+    background-color: #242424;
 }
 .mono-log {
     font-family: monospace;
     font-size: 12px;
 }
 """
+
+
+def apply_color_scheme(theme: str) -> None:
+    """Apply Libadwaita color scheme ('system', 'light', or 'dark')."""
+    try:
+        mgr = Adw.StyleManager.get_default()
+    except Exception:  # noqa: BLE001
+        return
+    if mgr is None:
+        return
+    norm = str(theme or "system").strip().lower()
+    if norm == "dark":
+        mgr.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+    elif norm == "light":
+        mgr.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
+    else:
+        mgr.set_color_scheme(Adw.ColorScheme.DEFAULT)
+
+
+def format_last_played(iso_str: str) -> str:
+    """Format an ISO-8601 timestamp into concise local 'YYYY-MM-DD HH:MM' or date."""
+    if not isinstance(iso_str, str):
+        return ""
+    raw = iso_str.strip()
+    if not raw:
+        return ""
+    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return ""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone()
+    if "T" not in raw and "t" not in raw and " " not in raw:
+        return dt.strftime("%Y-%m-%d")
+    return dt.strftime("%Y-%m-%d %H:%M")
 
 
 def run_in_thread(

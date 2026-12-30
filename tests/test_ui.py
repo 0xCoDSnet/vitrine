@@ -205,8 +205,9 @@ def test_main_window_empty_and_populated_autosave(
     win = MainWindow(app, paths)
     _drain_main_loop()
 
-    assert win._content_stack.get_visible_child_name() == "empty"
+    assert win._library_stack.get_visible_child_name() == "empty"
     assert win._runner_banner.get_revealed() is True
+    assert win._runtimes_page.get_needs_attention() is True
     win.destroy()
     _drain_main_loop()
 
@@ -233,7 +234,15 @@ def test_main_window_empty_and_populated_autosave(
     _drain_main_loop()
 
     assert win2._runner_banner.get_revealed() is False
-    assert win2._content_stack.get_visible_child_name() == "detail"
+    assert win2._runtimes_page.get_needs_attention() is False
+    assert win2._library_stack.get_visible_child_name() == "games"
+    assert "demo-game" in win2._game_cards
+    assert "demo-game" in win2._game_list_rows
+
+    win2.open_game_detail("demo-game")
+    _drain_main_loop()
+    assert win2._library_nav.get_visible_page() is win2._detail_nav_page
+    assert win2._header_left_stack.get_visible_child_name() == "detail"
     assert win2._hero_title.get_text() == "Demo Game"
     assert win2._gfx_expander.get_expanded() is False
     assert win2._prefix_expander.get_expanded() is False
@@ -715,6 +724,7 @@ def test_lan_dialog_states_and_lifecycle(
     from gi.repository import GLib  # type: ignore[import-not-found]
 
     win_stop_calls: list[bool] = []
+    observed_tabs: list[str | None] = []
     app = VitrineApp(paths, open_dialog="lan")
 
     def _on_app_activate(a: VitrineApp) -> None:
@@ -726,14 +736,23 @@ def test_lan_dialog_states_and_lifecycle(
         )
         a.window._lan_started_by_app = True
 
+        def _check_and_quit() -> bool:
+            assert a.window is not None
+            observed_tabs.append(a.window._view_stack.get_visible_child_name())
+            a.quit()
+            return False
+
+        GLib.timeout_add(150, _check_and_quit)
+
     app.connect_after("activate", _on_app_activate)
-    GLib.timeout_add(150, lambda: (app.quit(), False)[1])
 
     rc = app.run([])
     assert rc == 0
     assert app.window is not None
     assert isinstance(app.window, MainWindow)
-    assert app.window._lan_btn is not None
+    assert app.window._lan_view is not None
+    assert app.window._lan_header_pill is not None
+    assert observed_tabs == ["lan"]
     assert win_stop_calls == [True]
 
 
@@ -778,7 +797,14 @@ def test_app_id_valid_and_no_markup_warnings_en_ru(tmp_path: Path) -> None:
             app = VitrineApp(paths)
             win = MainWindow(app, paths)
             _drain_main_loop()
+            win.open_game_detail("dnd-game")
+            _drain_main_loop()
             assert win._hero_title.get_text() == "Dungeons & Dragons"
+
+            shortcuts = win.open_shortcuts_window()
+            _drain_main_loop()
+            assert shortcuts is not None
+            shortcuts.destroy()
 
             from vitrine.ui.lan_dialog import LanDialog
 
@@ -1416,11 +1442,15 @@ def test_ui_remediation_restart_banner_lan_save_error_and_runtime_lan_cb(
     assert win._update_banner.get_button_label() == t("update.btn_restart")
     assert win._update_banner.get_revealed() is True
 
-    # (9) MainWindow.open_runtime_dialog passes lan_manager.is_running, and RuntimeDialog forwards it
+    # (9) MainWindow.open_runtime_dialog passes lan_manager.is_running, and embedded RuntimeView forwards it
+    from vitrine.ui.runtime_dialog import RuntimeView
+
     captured_cb: list[Any] = []
-    rt_dlg = win.open_runtime_dialog()
+    rt_view = win.open_runtime_dialog()
     _drain_main_loop()
-    assert rt_dlg._is_lan_active_cb == win.lan_manager.is_running
+    assert isinstance(rt_view, RuntimeView)
+    assert win._view_stack.get_visible_child_name() == "runtimes"
+    assert rt_view._is_lan_active_cb == win.lan_manager.is_running
 
     et_asset = ReleaseAsset(
         kind="easytier",
@@ -1449,14 +1479,13 @@ def test_ui_remediation_restart_banner_lan_save_error_and_runtime_lan_cb(
         captured_cb.append(kw.get("is_lan_active_cb"))
         return RuntimeApplyResult(updated=[], deferred=["easytier"], failed={})
 
-    monkeypatch.setattr(rt_dlg.update_manager, "apply_runtime_updates", _fake_apply)
-    rt_dlg._apply_all_runtime_updates(rt_report)
+    monkeypatch.setattr(rt_view.update_manager, "apply_runtime_updates", _fake_apply)
+    rt_view._apply_all_runtime_updates(rt_report)
     deadline = time.monotonic() + 2.0
-    while rt_dlg._update_check_busy and time.monotonic() < deadline:
+    while rt_view._update_check_busy and time.monotonic() < deadline:
         _drain_main_loop(10)
         time.sleep(0.01)
     assert captured_cb == [win.lan_manager.is_running]
-    rt_dlg.emit("closed")
 
     # Standalone RuntimeDialog defaults to LanManager(paths).is_running
     standalone_dlg = RuntimeDialog(paths)
@@ -1773,3 +1802,233 @@ def test_lan_dialog_relay_required_expander_persistence_and_white_ipv4_port(
         assert dlg_reopen._relay_entry.get_text() == live_uri
         dlg_reopen.emit("closed")
         _drain_main_loop()
+
+
+@requires_gtk
+def test_main_window_view_stack_tabs_and_attention_indicators(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vitrine.ui.app import VitrineApp
+    from vitrine.ui.lan_dialog import LanView
+    from vitrine.ui.main_window import MainWindow
+    from vitrine.ui.runtime_dialog import RuntimeView
+
+    set_language("en")
+    paths = _make_paths(tmp_path)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    app = VitrineApp(paths)
+    win = MainWindow(app, paths)
+    _drain_main_loop()
+
+    assert win._view_stack.get_visible_child_name() == "library"
+    assert win._header_left_stack.get_visible_child_name() == "library"
+    assert win._runtimes_page.get_needs_attention() is True
+    assert win._lan_page.get_needs_attention() is False
+
+    # Switch to LAN via open_lan_dialog()
+    lan_view = win.open_lan_dialog()
+    _drain_main_loop()
+    assert isinstance(lan_view, LanView)
+    assert win._view_stack.get_visible_child_name() == "lan"
+    assert win._header_left_stack.get_visible_child_name() == "lan"
+
+    # LAN connected status sets needs_attention + header pill
+    win._apply_lan_ui(True)
+    assert win._lan_page.get_needs_attention() is True
+    assert win._lan_header_pill.get_text() == t("lan.status_online_short")
+    win._apply_lan_ui(False)
+    assert win._lan_page.get_needs_attention() is False
+    assert win._lan_header_pill.get_text() == t("lan.status_offline_short")
+
+    # Switch to Runtimes via open_runtime_dialog()
+    rt_view = win.open_runtime_dialog()
+    _drain_main_loop()
+    assert isinstance(rt_view, RuntimeView)
+    assert win._view_stack.get_visible_child_name() == "runtimes"
+    assert win._header_left_stack.get_visible_child_name() == "runtimes"
+
+    # Installing Wine clears runtimes needs_attention
+    _create_fake_managed_wine(paths)
+    win._refresh_runners()
+    _drain_main_loop()
+    assert win._runtimes_page.get_needs_attention() is False
+
+    # Switch back to Library via show_tab()
+    win.show_tab("library")
+    _drain_main_loop()
+    assert win._view_stack.get_visible_child_name() == "library"
+    assert win._header_left_stack.get_visible_child_name() == "library"
+
+    win.destroy()
+    _drain_main_loop()
+
+
+@requires_gtk
+def test_main_window_library_grid_list_favorites_filter_sort_notes_and_detail(
+    tmp_path: Path,
+) -> None:
+    from vitrine.ui.app import VitrineApp
+    from vitrine.ui.main_window import MainWindow
+
+    set_language("en")
+    paths = _make_paths(tmp_path)
+    _create_fake_managed_wine(paths)
+
+    games = [
+        GameEntry(
+            id="zelda-clone",
+            name="Zelda Clone",
+            exe="/tmp/zelda.exe",
+            workdir="/tmp",
+            prefix="zelda-clone",
+            favorite=False,
+            last_played="2026-03-10T12:00:00Z",
+        ),
+        GameEntry(
+            id="alpha-quest",
+            name="Alpha Quest",
+            exe="/tmp/alpha.exe",
+            workdir="/tmp",
+            prefix="alpha-quest",
+            favorite=True,
+            last_played="",
+        ),
+        GameEntry(
+            id="mid-runner",
+            name="Mid Runner",
+            exe="/tmp/mid.exe",
+            workdir="/tmp",
+            prefix="mid-runner",
+            favorite=False,
+            last_played="2026-05-01T18:30:00Z",
+        ),
+    ]
+    update_config(paths, lambda c: c.games.update({g.id: g for g in games}))
+
+    app = VitrineApp(paths)
+    win = MainWindow(app, paths)
+    _drain_main_loop()
+
+    # Default Grid view, sorted by name
+    assert win._library_stack.get_visible_child_name() == "games"
+    assert win._view_mode_stack.get_visible_child_name() == "grid"
+    assert [g.id for g in win._filtered_sorted_games()] == [
+        "alpha-quest",
+        "mid-runner",
+        "zelda-clone",
+    ]
+
+    # Toggle Grid -> List and persist to games.json
+    win._on_toggle_view_mode(win._view_mode_btn)
+    _drain_main_loop()
+    assert win._view_mode_stack.get_visible_child_name() == "list"
+    assert load_config(paths).settings.library_view == "list"
+
+    # Toggle back List -> Grid
+    win.set_library_view("grid")
+    _drain_main_loop()
+    assert win._view_mode_stack.get_visible_child_name() == "grid"
+    assert load_config(paths).settings.library_view == "grid"
+
+    # Sort by recently played: mid-runner (May) -> zelda-clone (Mar) -> alpha-quest (never)
+    win.set_library_sort("recent")
+    _drain_main_loop()
+    assert [g.id for g in win._filtered_sorted_games()] == [
+        "mid-runner",
+        "zelda-clone",
+        "alpha-quest",
+    ]
+
+    # Filter: favorites
+    win.set_library_filter("favorites")
+    _drain_main_loop()
+    assert list(win._game_cards.keys()) == ["alpha-quest"]
+
+    # Toggle favorite on mid-runner -> persists and appears in favorites filter
+    win.toggle_favorite("mid-runner")
+    _drain_main_loop()
+    assert load_config(paths).games["mid-runner"].favorite is True
+    assert set(win._game_cards.keys()) == {"alpha-quest", "mid-runner"}
+
+    # Filter: running (none -> no_matches, then one running -> games)
+    win.set_library_filter("running")
+    _drain_main_loop()
+    assert win._library_stack.get_visible_child_name() == "no_matches"
+
+    win._running_map["zelda-clone"] = True
+    win._rebuild_library_views()
+    _drain_main_loop()
+    assert win._library_stack.get_visible_child_name() == "games"
+    assert list(win._game_cards.keys()) == ["zelda-clone"]
+
+    # Reset filter to all and open Game Detail
+    win.set_library_filter("all")
+    win.open_game_detail("mid-runner")
+    _drain_main_loop()
+    assert win._library_nav.get_visible_page() is win._detail_nav_page
+    assert win._header_left_stack.get_visible_child_name() == "detail"
+    assert win._hero_last_played_lbl.get_visible() is True
+    assert "2026-05-01" in win._hero_last_played_lbl.get_text()
+
+    # Edit notes and pop back to library (flushes debounced save immediately)
+    win._notes_entry.set_text("Use -opengl for co-op")
+    _drain_main_loop()
+    win._on_back_to_library()
+    _drain_main_loop()
+    assert win._library_nav.get_visible_page() is win._overview_nav_page
+    assert win._header_left_stack.get_visible_child_name() == "library"
+    assert load_config(paths).games["mid-runner"].notes == "Use -opengl for co-op"
+
+    win.destroy()
+    _drain_main_loop()
+
+
+@requires_gtk
+def test_main_window_theme_switching_and_shortcuts_en_ru(tmp_path: Path) -> None:
+    from gi.repository import Gtk  # type: ignore[import-not-found]
+
+    from vitrine.ui import select_combo_key
+    from vitrine.ui.app import VitrineApp
+    from vitrine.ui.main_window import MainWindow
+
+    paths = _make_paths(tmp_path)
+    set_language("en")
+
+    app = VitrineApp(paths)
+    win = MainWindow(app, paths)
+    _drain_main_loop()
+
+    # Default theme is system
+    assert win._theme_buttons["system"].get_active() is True
+
+    # Switch to dark via MainWindow
+    win.set_theme("dark")
+    _drain_main_loop()
+    assert load_config(paths).settings.theme == "dark"
+    assert win._theme_buttons["dark"].get_active() is True
+
+    # Switch to light via PreferencesDialog -> syncs back to MainWindow theme selector
+    prefs = win.open_preferences_dialog()
+    _drain_main_loop()
+    select_combo_key(prefs._theme_combo, prefs._theme_keys, "light")
+    _drain_main_loop()
+    assert load_config(paths).settings.theme == "light"
+    assert win._theme_buttons["light"].get_active() is True
+    prefs.close()
+
+    # Shortcuts window renders cleanly in EN and RU
+    try:
+        for lang in ("en", "ru"):
+            set_language(lang)
+            sc = win.open_shortcuts_window()
+            _drain_main_loop()
+            assert isinstance(sc, Gtk.ShortcutsWindow)
+            sc.destroy()
+            _drain_main_loop()
+    finally:
+        set_language("en")
+
+    win.destroy()
+    _drain_main_loop()

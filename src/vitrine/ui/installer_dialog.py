@@ -98,6 +98,14 @@ class InstallerDialog(Adw.Dialog):
         toolbar = Adw.ToolbarView()
 
         header = Adw.HeaderBar()
+        header.set_show_start_title_buttons(False)
+        header.set_show_end_title_buttons(False)
+        header.set_title_widget(
+            Adw.WindowTitle(
+                title=t("installer.title"),
+                subtitle=t("installer.step_counter", step=1, total=3),
+            )
+        )
         cancel_btn = Gtk.Button(label=t("common.cancel"))
         cancel_btn.connect("clicked", lambda _b: self.close())
         header.pack_start(cancel_btn)
@@ -239,6 +247,14 @@ class InstallerDialog(Adw.Dialog):
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
         header.set_show_back_button(False)
+        header.set_show_start_title_buttons(False)
+        header.set_show_end_title_buttons(False)
+        header.set_title_widget(
+            Adw.WindowTitle(
+                title=t("installer.page_running"),
+                subtitle=t("installer.step_counter", step=2, total=3),
+            )
+        )
         toolbar.add_top_bar(header)
 
         box = Gtk.Box(
@@ -424,6 +440,14 @@ class InstallerDialog(Adw.Dialog):
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
         header.set_show_back_button(False)
+        header.set_show_start_title_buttons(False)
+        header.set_show_end_title_buttons(False)
+        header.set_title_widget(
+            Adw.WindowTitle(
+                title=t("installer.page_confirm"),
+                subtitle=t("installer.step_counter", step=3, total=3),
+            )
+        )
         cancel_btn = Gtk.Button(label=t("common.cancel"))
         cancel_btn.connect("clicked", lambda _b: self.close())
         header.pack_start(cancel_btn)

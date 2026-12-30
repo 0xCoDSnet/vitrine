@@ -13,7 +13,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 from vitrine.core.config import load_config
 from vitrine.core.paths import AppPaths, resolve_paths
 from vitrine.i18n import set_language
-from vitrine.ui import APP_ID, CSS
+from vitrine.ui import APP_ID, CSS, apply_color_scheme
 from vitrine.ui.main_window import MainWindow
 
 
@@ -60,6 +60,26 @@ class VitrineApp(Adw.Application):
         self._css_loaded = False
         self.window: MainWindow | None = None
 
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        quit_action = Gio.SimpleAction.new("quit", None)
+        quit_action.connect("activate", lambda *_: self.quit())
+        self.add_action(quit_action)
+
+        accels: dict[str, list[str]] = {
+            "win.install-game": ["<Primary>i"],
+            "win.add-game": ["<Primary>n"],
+            "win.toggle-search": ["<Primary>f"],
+            "win.tab-library": ["<Primary>1"],
+            "win.tab-lan": ["<Primary>2"],
+            "win.tab-runtimes": ["<Primary>3"],
+            "win.open-preferences": ["<Primary>comma"],
+            "win.show-shortcuts": ["<Primary>question", "F1"],
+            "app.quit": ["<Primary>q"],
+        }
+        for action_name, keys in accels.items():
+            self.set_accels_for_action(action_name, keys)
+
     def _ensure_display_setup(self) -> None:
         if self._css_loaded:
             return
@@ -72,6 +92,7 @@ class VitrineApp(Adw.Application):
     def _ensure_window(self) -> MainWindow:
         self._ensure_display_setup()
         cfg = load_config(self.paths)
+        apply_color_scheme(cfg.settings.theme)
         set_language(cfg.settings.language)
         if self.window is None:
             self.window = MainWindow(self, self.paths)

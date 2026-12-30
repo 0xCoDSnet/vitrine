@@ -38,8 +38,11 @@ _RUNTIME_SECTIONS: tuple[tuple[str, str, str], ...] = (
 )
 
 
-class RuntimeDialog(Adw.Dialog):
-    """Manage Wine, DXVK, VKD3D-Proton, and EasyTier runtimes from GitHub Releases."""
+_SUMMARY_KINDS: tuple[str, ...] = ("wine", "dxvk", "vkd3d", "easytier")
+
+
+class RuntimeView(Gtk.Box):
+    """Embeddable view for managing Wine, DXVK, VKD3D-Proton, and EasyTier runtimes."""
 
     def __init__(
         self,
@@ -47,11 +50,14 @@ class RuntimeDialog(Adw.Dialog):
         *,
         on_changed: Callable[[], None] | None = None,
         is_lan_active_cb: Callable[[], bool] | None = None,
+        on_toast: Callable[[str], None] | None = None,
+        on_status_summary_changed: Callable[[bool], None] | None = None,
     ) -> None:
         super().__init__(
-            title=t("runtimes.title"),
-            content_width=620,
-            content_height=580,
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=0,
+            hexpand=True,
+            vexpand=True,
         )
         self.paths = paths
         self.manager = RuntimeManager(paths)
@@ -60,6 +66,8 @@ class RuntimeDialog(Adw.Dialog):
         self._is_lan_active_cb: Callable[[], bool] = (
             is_lan_active_cb if is_lan_active_cb is not None else LanManager(paths).is_running
         )
+        self._on_toast = on_toast
+        self._on_status_summary_changed = on_status_summary_changed
         self._closed = False
         self._busy_kinds: set[str] = set()
         self._update_check_busy = False
@@ -75,27 +83,22 @@ class RuntimeDialog(Adw.Dialog):
         self._progress_boxes: dict[str, Gtk.Box] = {}
         self._progress_bars: dict[str, Gtk.ProgressBar] = {}
         self._progress_labels: dict[str, Gtk.Label] = {}
-
-        self._toast_overlay = Adw.ToastOverlay()
-        toolbar_view = Adw.ToolbarView()
-
-        header = Adw.HeaderBar()
-        self._check_updates_btn = Gtk.Button(label=t("runtimes.check_updates_btn"))
-        self._check_updates_btn.connect("clicked", self._on_check_or_update_all)
-        header.pack_end(self._check_updates_btn)
-        toolbar_view.add_top_bar(header)
+        self._summary_chips: dict[str, Gtk.Label] = {}
 
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
 
         clamp = Adw.Clamp(
-            maximum_size=600,
+            maximum_size=720,
             margin_top=16,
             margin_bottom=24,
             margin_start=16,
             margin_end=16,
         )
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+        root_box.append(self._build_summary_card())
 
         for kind, title_key, desc_key in _RUNTIME_SECTIONS:
             section = self._build_kind_section(kind, title_key, desc_key)
@@ -114,7 +117,7 @@ class RuntimeDialog(Adw.Dialog):
             use_markup=False,
         )
         sys_icon = Gtk.Image.new_from_icon_name(
-            "emblem-ok-symbolic" if sys_wine else "dialog-warning-symbolic"
+            "object-select-symbolic" if sys_wine else "dialog-warning-symbolic"
         )
         sys_row.add_prefix(sys_icon)
         sys_group.add(sys_row)
@@ -122,20 +125,97 @@ class RuntimeDialog(Adw.Dialog):
 
         clamp.set_child(root_box)
         scrolled.set_child(clamp)
-        toolbar_view.set_content(scrolled)
-        self._toast_overlay.set_child(toolbar_view)
-        self.set_child(self._toast_overlay)
-        self.connect("closed", self._on_closed)
+        self.append(scrolled)
 
         self.refresh()
 
-    def _on_closed(self, _dialog: Adw.Dialog) -> None:
+    def _build_summary_card(self) -> Gtk.Box:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.add_css_class("card")
+        card.add_css_class("runtime-summary-card")
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self._summary_icon = Gtk.Image(pixel_size=28, valign=Gtk.Align.CENTER)
+        top_row.append(self._summary_icon)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        title_lbl = Gtk.Label(label=t("runtimes.summary_title"), xalign=0.0, wrap=True)
+        title_lbl.add_css_class("title-4")
+        text_box.append(title_lbl)
+
+        self._summary_subtitle = Gtk.Label(xalign=0.0, wrap=True)
+        self._summary_subtitle.add_css_class("dim-label")
+        self._summary_subtitle.add_css_class("caption")
+        text_box.append(self._summary_subtitle)
+        top_row.append(text_box)
+
+        self._check_updates_btn = Gtk.Button(
+            label=t("runtimes.check_updates_btn"),
+            valign=Gtk.Align.CENTER,
+        )
+        self._check_updates_btn.connect("clicked", self._on_check_or_update_all)
+        top_row.append(self._check_updates_btn)
+        card.append(top_row)
+
+        chips_flow = Gtk.FlowBox(
+            selection_mode=Gtk.SelectionMode.NONE,
+            column_spacing=8,
+            row_spacing=6,
+            max_children_per_line=4,
+            min_children_per_line=1,
+            homogeneous=False,
+        )
+        for kind in _SUMMARY_KINDS:
+            chip = Gtk.Label(xalign=0.0)
+            chip.add_css_class("chip-pill")
+            self._summary_chips[kind] = chip
+            chips_flow.append(chip)
+        card.append(chips_flow)
+
+        return card
+
+    def _refresh_summary(self) -> None:
+        wine_ready = bool(self.manager.list_installed("wine") or shutil.which("wine"))
+        self._summary_icon.set_from_icon_name(
+            "object-select-symbolic" if wine_ready else "dialog-warning-symbolic"
+        )
+        self._summary_icon.remove_css_class("success")
+        self._summary_icon.remove_css_class("warning")
+        self._summary_icon.add_css_class("success" if wine_ready else "warning")
+        self._summary_subtitle.set_text(
+            t("runtimes.summary_ready") if wine_ready else t("runtimes.summary_missing_wine")
+        )
+
+        for kind in _SUMMARY_KINDS:
+            chip = self._summary_chips[kind]
+            installed = bool(self.manager.list_installed(kind))
+            name = _KIND_DISPLAY.get(kind, kind.upper())
+            status_txt = (
+                t("runtimes.status_installed")
+                if installed
+                else t("runtimes.status_not_installed")
+            )
+            chip.set_text(f"{name}: {status_txt}")
+            chip.remove_css_class("status-pill-running")
+            chip.remove_css_class("chip-pill")
+            chip.add_css_class("status-pill-running" if installed else "chip-pill")
+
+        if self._on_status_summary_changed is not None:
+            self._on_status_summary_changed(wine_ready)
+
+    def trigger_check_or_update(self) -> None:
+        """Trigger update check or apply pending runtime updates."""
+        self._on_check_or_update_all(self._check_updates_btn)
+
+    def dispose_view(self) -> None:
+        """Mark the view disposed so background callbacks become no-ops."""
         self._closed = True
 
     def _show_toast(self, message: str) -> None:
         if self._closed:
             return
-        self._toast_overlay.add_toast(Adw.Toast(title=esc(message)))
+        if self._on_toast is not None:
+            self._on_toast(message)
 
     def _build_kind_section(self, kind: str, title_key: str, desc_key: str) -> Gtk.Box:
         container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -173,6 +253,7 @@ class RuntimeDialog(Adw.Dialog):
         """Reload installed runtimes from disk for Wine, DXVK, VKD3D, and EasyTier."""
         for kind, _t, _d in _RUNTIME_SECTIONS:
             self._refresh_kind(kind)
+        self._refresh_summary()
 
     def _refresh_kind(self, kind: str) -> None:
         group = self._groups[kind]
@@ -229,12 +310,12 @@ class RuntimeDialog(Adw.Dialog):
                 setcap_cmd = format_setcap_hint(core_bin)
                 if method == "cap_net_admin":
                     priv_sub = t("runtimes.easytier_priv_cap")
-                    priv_icon_name = "emblem-ok-symbolic"
+                    priv_icon_name = "object-select-symbolic"
                     show_copy = False
                     show_grant = False
                 elif method == "root":
                     priv_sub = t("runtimes.easytier_priv_root")
-                    priv_icon_name = "emblem-ok-symbolic"
+                    priv_icon_name = "object-select-symbolic"
                     show_copy = False
                     show_grant = False
                 elif method == "pkexec":
@@ -463,13 +544,12 @@ class RuntimeDialog(Adw.Dialog):
         try:
             self.manager.set_current(kind, tag)
         except Exception as exc:  # noqa: BLE001
-            self._toast_overlay.add_toast(Adw.Toast(title=esc(str(exc))))
+            self._show_toast(str(exc))
             return
         self._refresh_kind(kind)
+        self._refresh_summary()
         self._notify_changed()
-        self._toast_overlay.add_toast(
-            Adw.Toast(title=esc(t("runtimes.active_updated", kind=kind.upper(), tag=tag)))
-        )
+        self._show_toast(t("runtimes.active_updated", kind=kind.upper(), tag=tag))
 
     def _on_delete_version(self, kind: str, tag: str) -> None:
         def _work() -> None:
@@ -479,6 +559,7 @@ class RuntimeDialog(Adw.Dialog):
             if self._closed:
                 return
             self._refresh_kind(kind)
+            self._refresh_summary()
             self._notify_changed()
             self._show_toast(t("runtimes.deleted_toast", kind=kind.upper(), tag=tag))
 
@@ -542,6 +623,7 @@ class RuntimeDialog(Adw.Dialog):
             self._dl_buttons[kind].set_sensitive(True)
             self._progress_boxes[kind].set_visible(False)
             self._refresh_kind(kind)
+            self._refresh_summary()
             self._notify_changed()
             self._show_toast(t("runtimes.installed_toast", kind=kind.upper(), tag=asset.tag))
 
@@ -554,3 +636,64 @@ class RuntimeDialog(Adw.Dialog):
             self._show_toast(t("runtimes.install_failed", error=str(exc)))
 
         run_in_thread(_work, on_done=_done, on_error=_err)
+
+
+class RuntimeDialog(Adw.Dialog):
+    """Backwards-compatible Adw.Dialog wrapper around RuntimeView."""
+
+    def __init__(
+        self,
+        paths: AppPaths,
+        *,
+        on_changed: Callable[[], None] | None = None,
+        is_lan_active_cb: Callable[[], bool] | None = None,
+    ) -> None:
+        super().__init__(
+            title=t("runtimes.title"),
+            content_width=620,
+            content_height=580,
+        )
+        toast_overlay = Adw.ToastOverlay()
+        toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_top_bar(Adw.HeaderBar())
+
+        view = RuntimeView(
+            paths,
+            on_changed=on_changed,
+            is_lan_active_cb=is_lan_active_cb,
+            on_toast=lambda msg: self._show_toast(msg),
+        )
+        object.__setattr__(self, "_toast_overlay", toast_overlay)
+        object.__setattr__(self, "_view", view)
+
+        toolbar_view.set_content(view)
+        toast_overlay.set_child(toolbar_view)
+        self.set_child(toast_overlay)
+        self.connect("closed", self._on_closed)
+
+    def _on_closed(self, _dialog: Adw.Dialog) -> None:
+        self._view.dispose_view()
+
+    def _show_toast(self, message: str) -> None:
+        if self._view._closed:
+            return
+        self._toast_overlay.add_toast(Adw.Toast(title=esc(message)))
+
+    def refresh(self) -> None:
+        """Reload installed runtimes from disk."""
+        self._view.refresh()
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._view, name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in {"_toast_overlay", "_view"} or "_view" not in self.__dict__:
+            super().__setattr__(name, value)
+            return
+        if name in type(self).__dict__ or hasattr(Adw.Dialog, name):
+            super().__setattr__(name, value)
+            return
+        if hasattr(self._view, name):
+            setattr(self._view, name, value)
+            return
+        super().__setattr__(name, value)
