@@ -742,13 +742,18 @@ def test_lan_dialog_states_and_lifecycle(
         )
         a.window._lan_started_by_app = True
 
+        deadline = time.monotonic() + 3.0
+
         def _check_and_quit() -> bool:
             assert a.window is not None
-            observed_tabs.append(a.window._view_stack.get_visible_child_name())
+            current = a.window._view_stack.get_visible_child_name()
+            if current != "lan" and time.monotonic() < deadline:
+                return True
+            observed_tabs.append(current)
             a.quit()
             return False
 
-        GLib.timeout_add(150, _check_and_quit)
+        GLib.timeout_add(30, _check_and_quit)
 
     app.connect_after("activate", _on_app_activate)
 

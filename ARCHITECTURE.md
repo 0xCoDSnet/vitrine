@@ -58,7 +58,7 @@ flowchart LR
 | `src/vitrine/ui/lan_dialog.py` | `LanView` embedded P2P Virtual LAN tab + backwards-compatible `LanDialog` wrapper |
 | `src/vitrine/ui/runtime_dialog.py` | `RuntimeView` embedded Runtime Manager tab + backwards-compatible `RuntimeDialog` wrapper |
 | `src/vitrine/ui/installer_dialog.py` | `InstallerDialog` 3-step `Adw.NavigationView` wizard (Setup -> Running -> Confirm) |
-| `src/vitrine/ui/dialogs.py` | 2-tab `PreferencesDialog` (General with Appearance + Storage), `AddGameDialog`, `DeleteGameDialog`, `LogViewerDialog` |
+| `src/vitrine/ui/dialogs.py` | single-page `PreferencesDialog` (Appearance, General, Updates, Directories), `AddGameDialog`, `DeleteGameDialog`, `LogViewerDialog` |
 | `src/vitrine/ui/shortcuts.py` | `build_shortcuts_window` (`Gtk.ShortcutsWindow` overlay) |
 
 ## Safety Invariants
