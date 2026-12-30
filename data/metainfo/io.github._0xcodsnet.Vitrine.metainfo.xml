@@ -69,6 +69,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.3.1" date="2026-12-30">
+      <description>
+        <p>Fixed a library filter UX trap where switching to Favorites or Running with zero matches hid the filter bar; kept the filter bar visible above the no-matches state, added a Show All Games reset button, and allowed Escape to clear active filters.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-30">
       <description>
         <p>Redesigned the GTK4 and Libadwaita interface with unified Library, Virtual LAN, and Runtimes navigation, Grid and List library views with 1-click launch, favorites and filters, a streamlined single-screen active LAN view, per-game notes, System/Light/Dark appearance switching, keyboard shortcuts, and responsive narrow-window layout.</p>

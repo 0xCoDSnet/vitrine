@@ -60,15 +60,15 @@ Download the package for your distribution from [GitHub Releases](https://github
 
 - **Fedora / RHEL**:
   ```bash
-  sudo dnf install ./vitrine-0.3.0-1.noarch.rpm
+  sudo dnf install ./vitrine-0.3.1-1.noarch.rpm
   ```
 - **Debian / Ubuntu**:
   ```bash
-  sudo apt install ./vitrine_0.3.0_all.deb
+  sudo apt install ./vitrine_0.3.1_all.deb
   ```
 - **Arch Linux**:
   ```bash
-  sudo pacman -U ./vitrine-0.3.0-1-any.pkg.tar.zst
+  sudo pacman -U ./vitrine-0.3.1-1-any.pkg.tar.zst
   ```
 
 ### User-Space Installer (No `sudo` Required)
@@ -79,7 +79,7 @@ Install system GTK4 bindings once (if not already installed):
 - Ubuntu / Debian: `sudo apt install python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`
 - Arch Linux: `sudo pacman -S python python-gobject gtk4 libadwaita`
 
-Then run the user-space installer from a release tarball (`vitrine-0.3.0-linux-portable.tar.gz`) or git checkout:
+Then run the user-space installer from a release tarball (`vitrine-0.3.1-linux-portable.tar.gz`) or git checkout:
 
 ```bash
 ./packaging/install.sh
@@ -130,7 +130,7 @@ vitrine [OPTIONS] [COMMAND]
 | `vitrine update [--check\|--apply] [--runtimes-only] [--json]` | Check for or apply Vitrine and runtime updates (fail-closed SHA-256 + atomic rollback) |
 | `--root PATH` | Use a portable root directory (overrides `VITRINE_ROOT` and XDG paths) |
 | `--check-ui` | Verify GTK4 and Libadwaita bindings and exit |
-| `--version` | Print `vitrine 0.3.0` and exit |
+| `--version` | Print `vitrine 0.3.1` and exit |
 
 ## Automatic Updates & 1-Click Setup
 

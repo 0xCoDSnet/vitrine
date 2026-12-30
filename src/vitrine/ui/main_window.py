@@ -529,6 +529,9 @@ class MainWindow(Adw.ApplicationWindow):
             if self._search_bar.get_search_mode():
                 self._search_bar.set_search_mode(False)
                 return True
+            if self._library_filter != "all":
+                self.set_library_filter("all")
+                return True
         return False
 
     def _on_toggle_search(self) -> None:
@@ -956,6 +959,45 @@ class MainWindow(Adw.ApplicationWindow):
         self._search_bar.connect_entry(self._search_entry)
         box.append(self._search_bar)
 
+        # Persistent filter bar: 1-click filter pills + game count (hidden only when library is empty)
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+        pills_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        first_pill: Gtk.ToggleButton | None = None
+        for key in _LIBRARY_FILTERS:
+            btn = Gtk.ToggleButton(label=t(f"library.filter_{key}"))
+            btn.add_css_class("flat")
+            if first_pill is None:
+                first_pill = btn
+            else:
+                btn.set_group(first_pill)
+            if key == self._library_filter:
+                btn.set_active(True)
+            btn.connect("toggled", self._on_quick_filter_toggled, key)
+            self._quick_filter_btns[key] = btn
+            pills_box.append(btn)
+        top_row.append(pills_box)
+
+        self._library_count_lbl = Gtk.Label(
+            label=t("library.count", count=0),
+            xalign=1.0,
+            hexpand=True,
+            valign=Gtk.Align.CENTER,
+        )
+        self._library_count_lbl.add_css_class("dim-label")
+        self._library_count_lbl.add_css_class("caption")
+        top_row.append(self._library_count_lbl)
+
+        self._filter_bar_clamp = Adw.Clamp(
+            maximum_size=1100,
+            margin_top=14,
+            margin_bottom=4,
+            margin_start=18,
+            margin_end=18,
+        )
+        self._filter_bar_clamp.set_child(top_row)
+        box.append(self._filter_bar_clamp)
+
         self._library_stack = Gtk.Stack()
         self._library_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self._library_stack.set_hhomogeneous(False)
@@ -1017,11 +1059,19 @@ class MainWindow(Adw.ApplicationWindow):
         return status
 
     def _build_no_matches_state(self) -> Gtk.Widget:
-        return Adw.StatusPage(
+        status = Adw.StatusPage(
             icon_name="system-search-symbolic",
             title=t("library.no_matches_title"),
             description=t("library.no_matches_desc"),
         )
+        self._reset_filters_btn = Gtk.Button(
+            label=t("library.reset_filters_btn"),
+            halign=Gtk.Align.CENTER,
+        )
+        self._reset_filters_btn.add_css_class("pill")
+        self._reset_filters_btn.connect("clicked", lambda _b: self._reset_library_filters())
+        status.set_child(self._reset_filters_btn)
+        return status
 
     def _build_games_view(self) -> Gtk.Widget:
         scrolled = Gtk.ScrolledWindow()
@@ -1030,43 +1080,11 @@ class MainWindow(Adw.ApplicationWindow):
 
         clamp = Adw.Clamp(
             maximum_size=1100,
-            margin_top=18,
+            margin_top=10,
             margin_bottom=24,
             margin_start=18,
             margin_end=18,
         )
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-
-        # Header row: 1-click filter pills + game count
-        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-
-        pills_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        first_pill: Gtk.ToggleButton | None = None
-        for key in _LIBRARY_FILTERS:
-            btn = Gtk.ToggleButton(label=t(f"library.filter_{key}"))
-            btn.add_css_class("flat")
-            if first_pill is None:
-                first_pill = btn
-            else:
-                btn.set_group(first_pill)
-            if key == self._library_filter:
-                btn.set_active(True)
-            btn.connect("toggled", self._on_quick_filter_toggled, key)
-            self._quick_filter_btns[key] = btn
-            pills_box.append(btn)
-        top_row.append(pills_box)
-
-        self._library_count_lbl = Gtk.Label(
-            label=t("library.count", count=0),
-            xalign=1.0,
-            hexpand=True,
-            valign=Gtk.Align.CENTER,
-        )
-        self._library_count_lbl.add_css_class("dim-label")
-        self._library_count_lbl.add_css_class("caption")
-        top_row.append(self._library_count_lbl)
-
-        root.append(top_row)
 
         # Grid / List view stack
         self._view_mode_stack = Gtk.Stack()
@@ -1093,8 +1111,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._game_list.connect("row-activated", self._on_list_row_activated)
         self._view_mode_stack.add_named(self._game_list, "list")
 
-        root.append(self._view_mode_stack)
-        clamp.set_child(root)
+        clamp.set_child(self._view_mode_stack)
         scrolled.set_child(clamp)
         return scrolled
 
@@ -1135,6 +1152,11 @@ class MainWindow(Adw.ApplicationWindow):
         if self._syncing_filter or not btn.get_active():
             return
         self.set_library_sort(key)
+
+    def _reset_library_filters(self) -> None:
+        self._search_entry.set_text("")
+        self._search_bar.set_search_mode(False)
+        self.set_library_filter("all")
 
     def set_library_filter(self, filter_mode: str) -> None:
         """Set active library filter ('all', 'favorites', 'running') and refresh view."""
@@ -1228,10 +1250,12 @@ class MainWindow(Adw.ApplicationWindow):
         self._game_list_rows.clear()
 
         if not self._config.games:
+            self._filter_bar_clamp.set_visible(False)
             self._library_count_lbl.set_text(t("library.count", count=0))
             self._library_stack.set_visible_child_name("empty")
             return
 
+        self._filter_bar_clamp.set_visible(True)
         filtered = self._filtered_sorted_games()
         self._library_count_lbl.set_text(t("library.count", count=len(filtered)))
         if not filtered:

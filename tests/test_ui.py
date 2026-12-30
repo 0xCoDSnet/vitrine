@@ -2172,3 +2172,82 @@ def test_main_window_narrow_responsive_no_overflow_warnings(tmp_path: Path) -> N
         msg for msg in adw_warnings if "exceeds" in msg or "AdwToastOverlay" in msg
     ]
     assert overflow_warnings == [], f"Unexpected Adwaita overflow warnings: {overflow_warnings}"
+
+
+@requires_gtk
+def test_library_filter_bar_stays_visible_on_no_matches_and_resets(tmp_path: Path) -> None:
+    from gi.repository import Gdk  # type: ignore[import-not-found]
+
+    from vitrine.ui.app import VitrineApp
+    from vitrine.ui.main_window import MainWindow
+
+    set_language("en")
+    paths = _make_paths(tmp_path)
+    _create_fake_managed_wine(paths)
+
+    game = GameEntry(
+        id="solo-game",
+        name="Solo Game",
+        exe="/tmp/solo.exe",
+        workdir="/tmp",
+        prefix="solo-game",
+        favorite=False,
+    )
+    update_config(paths, lambda c: c.games.__setitem__(game.id, game))
+
+    app = VitrineApp(paths)
+    win = MainWindow(app, paths)
+    _drain_main_loop()
+
+    # Initial state: 1 game -> games page, filter bar visible
+    assert win._library_stack.get_visible_child_name() == "games"
+    assert win._filter_bar_clamp.get_visible() is True
+    assert "solo-game" in win._game_cards
+
+    # Click Favorites (0 favorites) -> no_matches, filter bar & All Games pill stay visible
+    win._quick_filter_btns["favorites"].emit("clicked")
+    _drain_main_loop()
+    assert win._library_filter == "favorites"
+    assert win._library_stack.get_visible_child_name() == "no_matches"
+    assert win._filter_bar_clamp.get_visible() is True
+    assert win._quick_filter_btns["all"].get_visible() is True
+
+    # Click All Games pill -> restores games view with solo-game card
+    win._quick_filter_btns["all"].emit("clicked")
+    _drain_main_loop()
+    assert win._library_filter == "all"
+    assert win._library_stack.get_visible_child_name() == "games"
+    assert "solo-game" in win._game_cards
+
+    # Click Running (0 running) -> no_matches + filter bar visible -> click Reset button
+    win._quick_filter_btns["running"].emit("clicked")
+    _drain_main_loop()
+    assert win._library_filter == "running"
+    assert win._library_stack.get_visible_child_name() == "no_matches"
+    assert win._filter_bar_clamp.get_visible() is True
+
+    win._reset_filters_btn.emit("clicked")
+    _drain_main_loop()
+    assert win._library_filter == "all"
+    assert win._library_stack.get_visible_child_name() == "games"
+    assert "solo-game" in win._game_cards
+
+    # Escape resets active filter back to "all" when search bar is closed
+    win._quick_filter_btns["favorites"].emit("clicked")
+    _drain_main_loop()
+    assert win._library_filter == "favorites"
+    handled = win._on_key_pressed(None, Gdk.KEY_Escape, 0, Gdk.ModifierType(0))  # type: ignore[arg-type]
+    _drain_main_loop()
+    assert handled is True
+    assert win._library_filter == "all"
+    assert win._library_stack.get_visible_child_name() == "games"
+
+    # With 0 games -> empty state and filter bar hidden
+    update_config(paths, lambda c: c.games.clear())
+    win._reload_library()
+    _drain_main_loop()
+    assert win._library_stack.get_visible_child_name() == "empty"
+    assert win._filter_bar_clamp.get_visible() is False
+
+    win.destroy()
+    _drain_main_loop()
