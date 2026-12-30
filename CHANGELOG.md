@@ -4,6 +4,14 @@ All notable changes to Vitrine are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-30
+
+### Fixed
+
+- Kept the Library filter bar (`All Games` / `Favorites` / `Running`) visible above the empty-match state so selecting a filter with zero matches no longer hides the controls to return to `All Games`.
+- Added a **Show All Games** reset button on the "No Matching Games" screen and `Escape` key shortcut to reset active library filters.
+- Polled for `open_dialog="lan"` tab switching in `tests/test_ui.py` instead of using a fixed 150ms sleep.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added
